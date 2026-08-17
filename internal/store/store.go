@@ -532,6 +532,14 @@ func ClearOrderSubsidy(ctx context.Context, q DBTX, orderID int64) error {
 	return err
 }
 
+// ClearOrderSubsidyFreezeRef removes only the temporary freeze transaction
+// reference after successful write-off. The settled order's subsidy amount,
+// payable amount, and account association remain as financial history.
+func ClearOrderSubsidyFreezeRef(ctx context.Context, q DBTX, orderID int64) error {
+	_, err := q.ExecContext(ctx, `UPDATE orders SET subsidy_txn_id=0 WHERE id=?`, orderID)
+	return err
+}
+
 func SetOrderStatus(ctx context.Context, q DBTX, id int64, from, to, operator string) error {
 	res, err := q.ExecContext(ctx, `UPDATE orders SET status=?, updated_by=? WHERE id=? AND status=?`, to, operator, id, from)
 	if err != nil {

@@ -2,7 +2,9 @@ package service_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 
@@ -220,6 +222,54 @@ func TestUniqueAccount(t *testing.T) {
 	}
 }
 
+func TestOpenAccountRollsBackWhenOpenTxnFails(t *testing.T) {
+	svc := setupService(t)
+	ctx := context.Background()
+	elder := makeElder(t, svc, ctx, "open-rollback", "北区", nil)
+	month := monthOf(today())
+
+	db, err := sql.Open("mysql", os.Getenv("TEST_DB_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DROP TRIGGER IF EXISTS fail_open_subsidy_txn`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER fail_open_subsidy_txn BEFORE INSERT ON subsidy_txns FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected open txn failure'`); err != nil {
+		t.Fatal(err)
+	}
+	triggerPresent := true
+	defer func() {
+		if triggerPresent {
+			_, _ = db.Exec(`DROP TRIGGER IF EXISTS fail_open_subsidy_txn`)
+		}
+	}()
+
+	account := &model.SubsidyAccount{ElderID: elder.ID, Month: month, TotalAmount: 1000}
+	if err := svc.OpenSubsidyAccount(ctx, account); err == nil {
+		t.Fatal("expected injected open transaction failure")
+	}
+	if _, err := db.Exec(`DROP TRIGGER IF EXISTS fail_open_subsidy_txn`); err != nil {
+		t.Fatal(err)
+	}
+	triggerPresent = false
+
+	// The failed attempt must not leave an account behind, so retrying the same
+	// elder and month succeeds instead of hitting the monthly unique key.
+	retry := &model.SubsidyAccount{ElderID: elder.ID, Month: month, TotalAmount: 1000}
+	if err := svc.OpenSubsidyAccount(ctx, retry); err != nil {
+		t.Fatalf("retry after rolled-back open failed: %v", err)
+	}
+	_, total, err := svc.ListSubsidyTxns(ctx, retry.ID, 0, "", model.TxnOpen, 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("open transaction count = %d, want 1", total)
+	}
+}
+
 // TestSubsidyFreezeReleaseWriteoff exercises the full lifecycle: confirm (freeze),
 // cancel (release), and sign-off success (use) / reject (release).
 func TestSubsidyFreezeReleaseWriteoff(t *testing.T) {
@@ -273,6 +323,16 @@ func TestSubsidyFreezeReleaseWriteoff(t *testing.T) {
 	// Remaining unchanged by use (frozen converted to used).
 	if accAfterUse.Remaining != 1800 {
 		t.Fatalf("remaining after use = %d, want 1800", accAfterUse.Remaining)
+	}
+	o2DB, err := svc.GetOrder(ctx, o2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o2DB.SubsidyAmount != 200 || o2DB.PayableAmount != 600 || o2DB.SubsidyAccountID != acc.ID {
+		t.Fatalf("signed order lost subsidy history: subsidy=%d payable=%d account=%d", o2DB.SubsidyAmount, o2DB.PayableAmount, o2DB.SubsidyAccountID)
+	}
+	if o2DB.SubsidyTxnID != 0 {
+		t.Fatalf("signed order still references freeze transaction %d", o2DB.SubsidyTxnID)
 	}
 
 	// 3) Confirm -> dispatch -> reject: frozen released, not counted as used.

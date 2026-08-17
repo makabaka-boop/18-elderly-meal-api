@@ -694,10 +694,9 @@ func (s *Service) useSubsidy(ctx context.Context, tx store.DBTX, o *model.Order,
 	if err := store.CreateSubsidyTxn(ctx, tx, txn); err != nil {
 		return response.NewBizError(response.CodeDBError, err.Error())
 	}
-	if err := store.ClearOrderSubsidy(ctx, tx, o.ID); err != nil {
+	if err := store.ClearOrderSubsidyFreezeRef(ctx, tx, o.ID); err != nil {
 		return response.NewBizError(response.CodeDBError, err.Error())
 	}
-	o.SubsidyAccountID = 0
 	o.SubsidyTxnID = 0
 	return nil
 }
@@ -863,7 +862,13 @@ func (s *Service) OpenSubsidyAccount(ctx context.Context, a *model.SubsidyAccoun
 		}
 		a.TotalAmount = rule.MonthlyCap
 	}
-	if err := store.CreateSubsidyAccount(ctx, s.db, a); err != nil {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+
+	if err := store.CreateSubsidyAccount(ctx, tx, a); err != nil {
 		// Duplicate (elder_id, month) -> unique constraint violation.
 		if isDupKey(err) {
 			return response.NewBizError(response.CodeStateConflict, "an account already exists for this elder and month")
@@ -875,10 +880,13 @@ func (s *Service) OpenSubsidyAccount(ctx context.Context, a *model.SubsidyAccoun
 		AccountID: a.ID, ElderID: a.ElderID, Month: a.Month, Type: model.TxnOpen,
 		Amount: a.TotalAmount, BalanceAfter: bal, Note: "account opened", Operator: a.CreatedBy,
 	}
-	if err := store.CreateSubsidyTxn(ctx, s.db, txn); err != nil {
+	if err := store.CreateSubsidyTxn(ctx, tx, txn); err != nil {
 		return response.NewBizError(response.CodeDBError, err.Error())
 	}
-	store.LogOp(ctx, s.db, "subsidy_account", a.ID, "open", a.CreatedBy, a.Month)
+	store.LogOp(ctx, tx, "subsidy_account", a.ID, "open", a.CreatedBy, a.Month)
+	if err := tx.Commit(); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
 	return nil
 }
 
