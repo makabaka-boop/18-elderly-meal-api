@@ -873,12 +873,55 @@ func GetPlan(ctx context.Context, q DBTX, id int64) (*model.Plan, error) {
 	return p, nil
 }
 
+// GetPlanForUpdate reads a plan and its current meals while locking the plan
+// row. Status changes and plan edits must wait until the surrounding
+// transaction finishes.
+func GetPlanForUpdate(ctx context.Context, q DBTX, id int64) (*model.Plan, error) {
+	p := &model.Plan{}
+	var archived sql.NullTime
+	var eff, end, weekdays dateStr
+	err := q.QueryRowContext(ctx,
+		`SELECT id, elder_id, effective_date, end_date, weekdays, default_note, status, created_by, updated_by, created_at, updated_at, archived_at
+		 FROM meal_plans WHERE id=? FOR UPDATE`, id).
+		Scan(&p.ID, &p.ElderID, &eff, &end, &weekdays, &p.DefaultNote, &p.Status, &p.CreatedBy, &p.UpdatedBy, &p.CreatedAt, &p.UpdatedAt, &archived)
+	if err != nil {
+		return nil, err
+	}
+	p.EffectiveDate = eff.String()
+	p.EndDate = end.String()
+	p.Weekdays = model.ParseWeekdays(weekdays.String())
+	p.ArchivedAt = archivedTime(archived)
+	p.Meals, err = planMeals(ctx, q, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
 func UpdatePlan(ctx context.Context, q DBTX, p *model.Plan) error {
-	_, err := q.ExecContext(ctx,
+	res, err := q.ExecContext(ctx,
 		`UPDATE meal_plans SET elder_id=?, effective_date=?, end_date=?, weekdays=?, default_note=?, updated_by=? WHERE id=? AND archived_at IS NULL`,
 		p.ElderID, p.EffectiveDate, p.EndDate, model.JoinWeekdays(p.Weekdays), p.DefaultNote, p.UpdatedBy, p.ID)
 	if err != nil {
 		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		// MySQL reports zero affected rows when all assigned values are
+		// unchanged. Distinguish that valid case from a missing/archived plan
+		// before replacing its meals.
+		var exists bool
+		if err := q.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM meal_plans WHERE id=? AND archived_at IS NULL)`, p.ID).
+			Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNoRow
+		}
 	}
 	return replacePlanMeals(ctx, q, p.ID, p.Meals)
 }

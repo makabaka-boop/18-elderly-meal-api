@@ -223,6 +223,60 @@ func TestPlanLifecycle(t *testing.T) {
 	}
 }
 
+func TestUpdateMissingOrArchivedPlanRejected(t *testing.T) {
+	svc := setupService(t)
+	ctx := context.Background()
+	op := "tester"
+
+	elder := &model.Elder{Name: "林奶奶", Phone: "13700137011", Address: "光明路4号", CommunityArea: "东片区"}
+	if err := svc.CreateElder(ctx, elder); err != nil {
+		t.Fatal(err)
+	}
+	iso, _ := model.ISOWeekday(planToday())
+	update := &model.Plan{
+		ID:            99999,
+		ElderID:       elder.ID,
+		EffectiveDate: planToday(),
+		EndDate:       planDate(7),
+		Weekdays:      []int{iso},
+		Meals:         []model.PlanMeal{{MealType: "lunch", Portions: 1}},
+		UpdatedBy:     op,
+	}
+	if err := svc.UpdatePlan(ctx, update); err == nil {
+		t.Fatal("updating a missing plan should fail")
+	} else if be, ok := err.(*response.BizError); !ok || be.Code != response.CodeNotFound {
+		t.Fatalf("expected not found for missing plan, got %v", err)
+	}
+
+	update.ID = 0
+	update.CreatedBy = op
+	if err := svc.CreatePlan(ctx, update); err != nil {
+		t.Fatal(err)
+	}
+	// Changing only meals is valid even when MySQL reports zero changed rows
+	// for the meal_plans UPDATE itself.
+	update.Meals = []model.PlanMeal{{MealType: "dinner", Portions: 2}}
+	if err := svc.UpdatePlan(ctx, update); err != nil {
+		t.Fatalf("meal-only update failed: %v", err)
+	}
+	if err := svc.ArchivePlan(ctx, update.ID, op); err != nil {
+		t.Fatal(err)
+	}
+	update.Meals = []model.PlanMeal{{MealType: "breakfast", Portions: 3}}
+	if err := svc.UpdatePlan(ctx, update); err == nil {
+		t.Fatal("updating an archived plan should fail")
+	} else if be, ok := err.(*response.BizError); !ok || be.Code != response.CodeNotFound {
+		t.Fatalf("expected not found for archived plan, got %v", err)
+	}
+	got, err := svc.GetPlan(ctx, update.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Meals) != 1 || got.Meals[0].MealType != "dinner" {
+		t.Fatalf("archived plan meals were unexpectedly replaced: %+v", got.Meals)
+	}
+}
+
 // TestGenerateSuccessAndIdempotent creates a plan, publishes a matching menu, and
 // generates orders for the date. A second generation must be idempotent.
 func TestGenerateSuccessAndIdempotent(t *testing.T) {

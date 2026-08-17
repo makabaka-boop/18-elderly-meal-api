@@ -601,6 +601,9 @@ func (s *Service) UpdatePlan(ctx context.Context, p *model.Plan) error {
 	}
 	defer tx.Rollback()
 	if err := store.UpdatePlan(ctx, tx, p); err != nil {
+		if err == store.ErrNoRow {
+			return response.ErrNotFound("meal plan not found")
+		}
 		return response.NewBizError(response.CodeDBError, err.Error())
 	}
 	store.LogOp(ctx, tx, "meal_plan", p.ID, "update", p.UpdatedBy, "")
@@ -761,6 +764,36 @@ func (s *Service) generateOne(ctx context.Context, plan model.Plan, meal model.P
 	}
 	defer tx.Rollback()
 
+	// Serialize generation with pause/archive/update and use the current plan
+	// data instead of the snapshots loaded before this transaction began.
+	current, err := store.GetPlanForUpdate(ctx, tx, plan.ID)
+	if err == sql.ErrNoRows {
+		item.Result = model.GenSkipped
+		item.Reason = "plan is no longer available"
+		return item
+	}
+	if err != nil {
+		item.Result = model.GenFailed
+		item.Reason = err.Error()
+		return item
+	}
+	match, err := model.WeekdayMatches(serveDate, current.Weekdays)
+	if err != nil || current.Status != model.PlanActive || current.ArchivedAt != nil ||
+		serveDate < current.EffectiveDate || serveDate > current.EndDate || !match {
+		item.Result = model.GenSkipped
+		item.Reason = "plan is no longer active for this date"
+		return item
+	}
+	currentMeal, ok := findPlanMeal(current.Meals, meal.MealType)
+	if !ok {
+		item.Result = model.GenSkipped
+		item.Reason = "meal is no longer in the plan"
+		return item
+	}
+	plan = *current
+	meal = currentMeal
+	item.ElderID = plan.ElderID
+
 	// idempotency: a prior success log means the order already exists
 	existing, err := store.GetGenLog(ctx, tx, plan.ID, serveDate, meal.MealType)
 	if err != nil {
@@ -875,6 +908,15 @@ func (s *Service) generateOne(ctx context.Context, plan model.Plan, meal model.P
 	item.Result = model.GenSuccess
 	item.OrderID = order.ID
 	return item
+}
+
+func findPlanMeal(meals []model.PlanMeal, mealType string) (model.PlanMeal, bool) {
+	for _, meal := range meals {
+		if meal.MealType == mealType {
+			return meal, true
+		}
+	}
+	return model.PlanMeal{}, false
 }
 
 func writeGenLog(ctx context.Context, q store.DBTX, batchID string, planID int64, serveDate, mealType, result, reason string, orderID int64) error {
