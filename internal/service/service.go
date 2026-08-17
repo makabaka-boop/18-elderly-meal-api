@@ -617,16 +617,39 @@ func (s *Service) AddBatchTask(ctx context.Context, batchID, taskID int64, opera
 		return nil, response.ErrState("tasks can only be added to a draft batch")
 	}
 
-	// Task must exist and be confirmed (pending dispatch).
-	task, err := store.GetTask(ctx, tx, taskID)
+	// Lock the task before checking active membership. Additions to different
+	// batches otherwise lock different batch rows and can both pass the
+	// check-before-insert sequence.
+	task, err := store.GetTaskForUpdate(ctx, tx, taskID)
 	if err != nil {
 		return nil, response.ErrNotFound("task not found")
 	}
 	if task.Status != model.TaskPending {
 		return nil, response.NewBizError(response.CodeStateConflict, "task is not a confirmed pending-dispatch task")
 	}
+	order, err := store.GetOrder(ctx, tx, task.OrderID)
+	if err != nil {
+		return nil, response.ErrNotFound("task order not found")
+	}
+	if order.ServeDate != b.ServeDate {
+		return nil, response.NewBizError(response.CodeStateConflict, "task serve date does not match batch")
+	}
+	if order.MealType != b.MealType {
+		return nil, response.NewBizError(response.CodeStateConflict, "task meal type does not match batch")
+	}
+	elder, err := store.GetElder(ctx, tx, order.ElderID)
+	if err != nil {
+		return nil, response.ErrNotFound("task elder not found")
+	}
+	if elder.CommunityArea != b.CommunityArea {
+		return nil, response.NewBizError(response.CodeStateConflict, "task community area does not match batch")
+	}
 	// Must not already belong to an active batch.
-	if active, _ := store.TaskActiveBatch(ctx, tx, taskID); active != 0 {
+	active, err := store.TaskActiveBatch(ctx, tx, taskID)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if active != 0 {
 		return nil, response.NewBizError(response.CodeStateConflict, "task already belongs to an active batch")
 	}
 

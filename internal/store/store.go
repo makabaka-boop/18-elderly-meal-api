@@ -611,6 +611,22 @@ func GetTask(ctx context.Context, q DBTX, id int64) (*model.DeliveryTask, error)
 	return t, nil
 }
 
+// GetTaskForUpdate locks a delivery task so active-batch eligibility checks
+// and membership insertion can be performed atomically across different
+// batches.
+func GetTaskForUpdate(ctx context.Context, q DBTX, id int64) (*model.DeliveryTask, error) {
+	t := &model.DeliveryTask{}
+	var dpID sql.NullInt64
+	err := q.QueryRowContext(ctx,
+		`SELECT id, order_id, delivery_person_id, status, created_by, updated_by, created_at, updated_at FROM delivery_tasks WHERE id=? FOR UPDATE`, id).
+		Scan(&t.ID, &t.OrderID, &dpID, &t.Status, &t.CreatedBy, &t.UpdatedBy, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	t.DeliveryPersonID = dpID.Int64
+	return t, nil
+}
+
 func GetTaskByOrder(ctx context.Context, q DBTX, orderID int64) (*model.DeliveryTask, error) {
 	t := &model.DeliveryTask{}
 	var dpID sql.NullInt64

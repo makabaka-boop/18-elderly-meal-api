@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,12 +50,13 @@ func batchFilterMeal(meal string) store.BatchFilter {
 	return store.BatchFilter{MealType: meal}
 }
 
-// fixtureSeq assigns a unique serve-date offset per menu so repeated fixture
-// creation within and across tests never collides on the enabled-menu
-// uniqueness rule. Reset per test via the helper resetFixtureSeq.
 var fixtureSeq int
+var batchFixtureMenu *model.Menu
 
-func resetFixtureSeq() { fixtureSeq = 0 }
+func resetFixtureSeq() {
+	fixtureSeq = 0
+	batchFixtureMenu = nil
+}
 
 // nextFixtureDate returns today plus a unique, increasing number of days so
 // each seeded menu has a distinct (serve_date, meal_type).
@@ -72,11 +74,13 @@ func seedBatchFixtures(t *testing.T, svc *service.Service, ctx context.Context, 
 	if err := svc.CreateElder(ctx, elder); err != nil {
 		t.Fatalf("create elder: %v", err)
 	}
-	menu := &model.Menu{ServeDate: nextFixtureDate(), MealType: "lunch", Dishes: []model.Dish{{Name: "测试餐"}}}
-	if err := svc.CreateMenu(ctx, menu); err != nil {
-		t.Fatalf("create menu: %v", err)
+	if batchFixtureMenu == nil {
+		batchFixtureMenu = &model.Menu{ServeDate: today(), MealType: "lunch", Dishes: []model.Dish{{Name: "测试餐"}}}
+		if err := svc.CreateMenu(ctx, batchFixtureMenu); err != nil {
+			t.Fatalf("create menu: %v", err)
+		}
 	}
-	order := &model.Order{ElderID: elder.ID, MenuID: menu.ID, Portions: 1, CreatedBy: op}
+	order := &model.Order{ElderID: elder.ID, MenuID: batchFixtureMenu.ID, Portions: 1, CreatedBy: op}
 	if err := svc.CreateOrder(ctx, order); err != nil {
 		t.Fatalf("create order: %v", err)
 	}
@@ -267,6 +271,94 @@ func TestBatchTaskEligibility(t *testing.T) {
 	ptask, _ := svc.GetTaskByOrder(ctx, pendingOrder.ID)
 	if ptask.Status != model.TaskPending {
 		t.Fatalf("expected pending task, got %s", ptask.Status)
+	}
+}
+
+func TestAddBatchTaskRejectsMismatchedDimensions(t *testing.T) {
+	svc := setupService(t)
+	ctx := context.Background()
+	resetFixtureSeq()
+	op := "tester"
+
+	_, task := seedBatchFixtures(t, svc, ctx, "东区")
+	cases := []struct {
+		name string
+		date string
+		meal string
+		area string
+	}{
+		{name: "serve date", date: time.Now().AddDate(0, 0, 1).Format("2006-01-02"), meal: "lunch", area: "东区"},
+		{name: "meal type", date: today(), meal: "dinner", area: "东区"},
+		{name: "community area", date: today(), meal: "lunch", area: "西区"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := svc.CreateBatch(ctx, &model.DeliveryBatch{
+				ServeDate: tc.date, MealType: tc.meal, CommunityArea: tc.area, CreatedBy: op,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.AddBatchTask(ctx, b.ID, task.ID, op); err == nil {
+				t.Fatalf("expected %s mismatch to be rejected", tc.name)
+			}
+			got, err := svc.GetBatch(ctx, b.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Tasks) != 0 {
+				t.Fatalf("mismatched task was added to batch: %+v", got.Tasks)
+			}
+		})
+	}
+}
+
+func TestConcurrentAddBatchTaskHasSingleActiveOwner(t *testing.T) {
+	svc := setupService(t)
+	ctx := context.Background()
+	resetFixtureSeq()
+	op := "tester"
+
+	_, task := seedBatchFixtures(t, svc, ctx, "东区")
+	batches := make([]*model.DeliveryBatch, 2)
+	for i := range batches {
+		b, err := svc.CreateBatch(ctx, &model.DeliveryBatch{
+			ServeDate: today(), MealType: "lunch", CommunityArea: "东区", CreatedBy: op,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batches[i] = b
+	}
+
+	start := make(chan struct{})
+	errs := make([]error, len(batches))
+	var wg sync.WaitGroup
+	for i, b := range batches {
+		wg.Add(1)
+		go func(i int, batchID int64) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = svc.AddBatchTask(ctx, batchID, task.ID, op)
+		}(i, b.ID)
+	}
+	close(start)
+	wg.Wait()
+
+	successes := 0
+	owners := 0
+	for i, err := range errs {
+		if err == nil {
+			successes++
+		}
+		got, getErr := svc.GetBatch(ctx, batches[i].ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		owners += len(got.Tasks)
+	}
+	if successes != 1 || owners != 1 {
+		t.Fatalf("task must have one active batch owner, successes=%d owners=%d errors=%v", successes, owners, errs)
 	}
 }
 
