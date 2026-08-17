@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"time"
 
 	"elderly-meal-api/internal/middleware"
 	"elderly-meal-api/internal/model"
@@ -444,6 +445,202 @@ func (h *Handler) StatsDeliveryCompletion(w http.ResponseWriter, r *http.Request
 func (h *Handler) StatsAreaSummary(w http.ResponseWriter, r *http.Request) {
 	date := r.URL.Query().Get("serve_date")
 	res, err := h.svc.StatsAreaSummary(r.Context(), date)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
+// ---------- subsidy rules ----------
+
+func (h *Handler) CreateSubsidyRule(w http.ResponseWriter, r *http.Request) {
+	var rule model.SubsidyRule
+	if !h.parseJSON(w, r, &rule) {
+		return
+	}
+	rule.CreatedBy = middleware.Operator(r)
+	rule.UpdatedBy = rule.CreatedBy
+	if err := h.svc.CreateSubsidyRule(r.Context(), &rule); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, rule)
+}
+
+func (h *Handler) GetSubsidyRule(w http.ResponseWriter, r *http.Request) {
+	rule, err := h.svc.GetSubsidyRule(r.Context(), pathID(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, rule)
+}
+
+func (h *Handler) UpdateSubsidyRule(w http.ResponseWriter, r *http.Request) {
+	var rule model.SubsidyRule
+	if !h.parseJSON(w, r, &rule) {
+		return
+	}
+	rule.ID = pathID(r)
+	rule.UpdatedBy = middleware.Operator(r)
+	if err := h.svc.UpdateSubsidyRule(r.Context(), &rule); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, rule)
+}
+
+func (h *Handler) ToggleSubsidyRule(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Status int `json:"status"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	rule, err := h.svc.GetSubsidyRule(r.Context(), pathID(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	status := body.Status
+	if status == 0 {
+		// Toggle: flip the current status.
+		if rule.Status == model.StatusActive {
+			status = model.StatusDisabled
+		} else {
+			status = model.StatusActive
+		}
+	}
+	if err := h.svc.SetSubsidyRuleStatus(r.Context(), pathID(r), status, middleware.Operator(r)); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, map[string]int{"status": status})
+}
+
+func (h *Handler) ListSubsidyRules(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := h.page(r)
+	items, total, err := h.svc.ListSubsidyRules(r.Context(), q.Get("community_area"), atoi64(q.Get("tag_id")), atoi(q.Get("status")), page, size)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.Page(w, items, total, page, size)
+}
+
+// ---------- subsidy accounts ----------
+
+func (h *Handler) OpenSubsidyAccount(w http.ResponseWriter, r *http.Request) {
+	var acc model.SubsidyAccount
+	if !h.parseJSON(w, r, &acc) {
+		return
+	}
+	acc.CreatedBy = middleware.Operator(r)
+	acc.UpdatedBy = acc.CreatedBy
+	if err := h.svc.OpenSubsidyAccount(r.Context(), &acc); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, acc)
+}
+
+func (h *Handler) GetSubsidyAccount(w http.ResponseWriter, r *http.Request) {
+	acc, err := h.svc.GetSubsidyAccount(r.Context(), pathID(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, acc)
+}
+
+func (h *Handler) ListSubsidyAccounts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := h.page(r)
+	items, total, err := h.svc.ListSubsidyAccounts(r.Context(), atoi64(q.Get("elder_id")), q.Get("month"), atoi(q.Get("status")), page, size)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.Page(w, items, total, page, size)
+}
+
+func (h *Handler) AdjustSubsidyAccount(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Delta int    `json:"delta"`
+		Note  string `json:"note"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	acc, err := h.svc.AdjustSubsidyAccount(r.Context(), pathID(r), body.Delta, body.Note, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, acc)
+}
+
+func (h *Handler) FreezeSubsidyAccount(w http.ResponseWriter, r *http.Request) {
+	acc, err := h.svc.SetSubsidyAccountStatus(r.Context(), pathID(r), model.SubsidyAccountFrozen, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, acc)
+}
+
+func (h *Handler) UnfreezeSubsidyAccount(w http.ResponseWriter, r *http.Request) {
+	acc, err := h.svc.SetSubsidyAccountStatus(r.Context(), pathID(r), model.SubsidyAccountActive, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, acc)
+}
+
+// ---------- subsidy transactions ----------
+
+func (h *Handler) ListSubsidyTxns(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := h.page(r)
+	items, total, err := h.svc.ListSubsidyTxns(r.Context(), atoi64(q.Get("account_id")), atoi64(q.Get("elder_id")), q.Get("month"), q.Get("type"), page, size)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.Page(w, items, total, page, size)
+}
+
+func (h *Handler) SubsidyTxnMonthlySummary(w http.ResponseWriter, r *http.Request) {
+	month := r.URL.Query().Get("month")
+	if month == "" {
+		month = time.Now().Format("2006-01")
+	}
+	res, err := h.svc.SubsidyTxnMonthlySummary(r.Context(), atoi64(r.URL.Query().Get("elder_id")), month)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
+// ---------- subsidy stats ----------
+
+func (h *Handler) StatsSubsidyMonthlyUsage(w http.ResponseWriter, r *http.Request) {
+	month := r.URL.Query().Get("month")
+	res, err := h.svc.StatsSubsidyMonthlyUsage(r.Context(), month)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
+func (h *Handler) StatsSubsidyAdjustments(w http.ResponseWriter, r *http.Request) {
+	month := r.URL.Query().Get("month")
+	res, err := h.svc.StatsSubsidyAdjustments(r.Context(), month)
 	if err != nil {
 		response.Fail(w, err)
 		return

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -23,7 +24,37 @@ func (s *Service) PingDB(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
+// DB exposes the underlying database for store-level tests.
+func (s *Service) DB() *sql.DB { return s.db }
+
 func todayStr() string { return time.Now().Format("2006-01-02") }
+
+// monthStr returns the current month as YYYY-MM.
+func monthStr() string { return time.Now().Format("2006-01") }
+
+// orderMonth extracts the YYYY-MM month from a YYYY-MM-DD serve date.
+func orderMonth(serveDate string) string {
+	if len(serveDate) >= 7 {
+		return serveDate[:7]
+	}
+	return monthStr()
+}
+
+// validMonth reports whether s is a YYYY-MM string.
+func validMonth(s string) bool {
+	if len(s) != 7 || s[4] != '-' {
+		return false
+	}
+	for i, c := range s {
+		switch {
+		case i == 4:
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // ---------- dietary tags ----------
 
@@ -159,6 +190,9 @@ func (s *Service) CreateMenu(ctx context.Context, m *model.Menu) error {
 	if m.Status == 0 {
 		m.Status = model.StatusActive
 	}
+	if m.UnitPrice < 0 {
+		return response.ErrInvalidParam("unit_price must not be negative")
+	}
 	if m.Status == model.StatusActive {
 		if id, _ := store.FindEnabledMenu(ctx, s.db, m.ServeDate, m.MealType); id != 0 {
 			return response.NewBizError(response.CodeStateConflict, "an enabled menu already exists for this date and meal type")
@@ -182,6 +216,9 @@ func (s *Service) GetMenu(ctx context.Context, id int64) (*model.Menu, error) {
 func (s *Service) UpdateMenu(ctx context.Context, m *model.Menu) error {
 	if err := validateMenu(m); err != nil {
 		return err
+	}
+	if m.UnitPrice < 0 {
+		return response.ErrInvalidParam("unit_price must not be negative")
 	}
 	if m.Status == model.StatusActive {
 		if id, _ := store.FindEnabledMenu(ctx, s.db, m.ServeDate, m.MealType); id != 0 && id != m.ID {
@@ -307,6 +344,9 @@ func (s *Service) CreateOrder(ctx context.Context, o *model.Order) error {
 	o.ServeDate = menu.ServeDate
 	o.MealType = menu.MealType
 	o.Status = model.OrderPending
+	o.UnitPrice = menu.UnitPrice
+	o.OriginalAmount = menu.UnitPrice * o.Portions
+	o.PayableAmount = o.OriginalAmount
 
 	if conflicts := ConflictNames(elder.Tags, menu.Dishes); len(conflicts) > 0 {
 		return response.NewBizError(response.CodeDietConflict,
@@ -340,6 +380,10 @@ func (s *Service) UpdateOrder(ctx context.Context, o *model.Order) error {
 	if existing.Status != model.OrderPending {
 		return response.ErrState("only pending orders can be updated")
 	}
+	// Pending orders have no subsidy yet: recompute amounts from the menu price snapshot.
+	o.UnitPrice = existing.UnitPrice
+	o.OriginalAmount = existing.UnitPrice * o.Portions
+	o.PayableAmount = o.OriginalAmount
 	if err := store.UpdateOrderFields(ctx, s.db, o); err != nil {
 		return response.NewBizError(response.CodeDBError, err.Error())
 	}
@@ -351,7 +395,10 @@ func (s *Service) ListOrders(ctx context.Context, f store.OrderFilter, page, siz
 }
 
 // ConfirmOrder transitions an order from pending to confirmed and creates a
-// delivery task in a single transaction.
+// delivery task in a single transaction. When the elder has an active subsidy
+// account and a matching enabled rule, the subsidy is computed (capped by the
+// order amount and the account remaining quota), frozen on the account, and a
+// freeze transaction is written — all within the same transaction.
 func (s *Service) ConfirmOrder(ctx context.Context, id int64, operator string) (*model.Order, error) {
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
@@ -366,6 +413,15 @@ func (s *Service) ConfirmOrder(ctx context.Context, id int64, operator string) (
 	if o.Status != model.OrderPending {
 		return nil, response.ErrState("only pending orders can be confirmed")
 	}
+
+	// Apply subsidy: match an enabled rule by the elder's area and tags, then
+	// freeze the deductible amount on the account (capped by order amount and
+	// remaining quota). Failures here are non-fatal: the order still confirms
+	// without subsidy (account frozen, no account, no rule, or zero amount).
+	if subsidyErr := s.applySubsidyFreeze(ctx, tx, o, operator); subsidyErr != nil {
+		return nil, subsidyErr
+	}
+
 	task := &model.DeliveryTask{OrderID: o.ID, Status: model.TaskPending, CreatedBy: operator, UpdatedBy: operator}
 	if err := store.CreateTask(ctx, tx, task); err != nil {
 		return nil, response.NewBizError(response.CodeDBError, err.Error())
@@ -373,7 +429,7 @@ func (s *Service) ConfirmOrder(ctx context.Context, id int64, operator string) (
 	if err := store.SetOrderStatus(ctx, tx, id, model.OrderPending, model.OrderConfirmed, operator); err != nil {
 		return nil, response.ErrState("order state changed, please retry")
 	}
-	store.LogOp(ctx, tx, "order", id, "confirm", operator, fmt.Sprintf("task:%d", task.ID))
+	store.LogOp(ctx, tx, "order", id, "confirm", operator, fmt.Sprintf("task:%d subsidy:%d", task.ID, o.SubsidyAmount))
 	if err := tx.Commit(); err != nil {
 		return nil, response.NewBizError(response.CodeDBError, err.Error())
 	}
@@ -382,8 +438,112 @@ func (s *Service) ConfirmOrder(ctx context.Context, id int64, operator string) (
 	return o, nil
 }
 
+// applySubsidyFreeze matches a rule and freezes the deductible amount on the
+// elder's account for the order's month. It mutates o (amounts and subsidy
+// references) and persists the freeze. If no subsidy applies, o is left with a
+// zero subsidy and payable = original. Only DB errors abort the transaction;
+// "no rule / no account / frozen account / zero amount" are treated as no subsidy.
+func (s *Service) applySubsidyFreeze(ctx context.Context, tx store.DBTX, o *model.Order, operator string) error {
+	o.SubsidyAmount = 0
+	o.PayableAmount = o.OriginalAmount
+	o.SubsidyAccountID = 0
+	o.SubsidyTxnID = 0
+	if o.OriginalAmount <= 0 {
+		return nil // free order, nothing to subsidize
+	}
+	elder, err := store.GetElder(ctx, tx, o.ElderID)
+	if err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	rule, err := store.MatchSubsidyRule(ctx, tx, elder.CommunityArea, elder.TagIDs)
+	if err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if rule == nil {
+		return nil // no enabled rule matches
+	}
+	month := orderMonth(o.ServeDate)
+	acc, err := store.GetSubsidyAccountByElderMonth(ctx, tx, elder.ID, month)
+	if err != nil || acc.Status != model.SubsidyAccountActive {
+		return nil // no account or account frozen: subsidy unavailable, order still confirms
+	}
+	// Lock the account row to serialize concurrent confirms on the same account.
+	acc, err = store.GetSubsidyAccountForUpdate(ctx, tx, acc.ID)
+	if err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	remaining := acc.TotalAmount - acc.UsedAmount - acc.FrozenAmount
+	deductible := rule.DeductionPerPortion * o.Portions
+	if deductible > o.OriginalAmount {
+		deductible = o.OriginalAmount
+	}
+	if deductible > remaining {
+		deductible = remaining
+	}
+	if deductible <= 0 {
+		return nil
+	}
+	if err := store.FreezeSubsidy(ctx, tx, acc.ID, deductible); err != nil {
+		if errors.Is(err, store.ErrQuotaInsufficient) {
+			// Raced past the remaining quota under concurrency: confirm without subsidy.
+			return nil
+		}
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	bal, _ := store.AccountBalanceAfter(ctx, tx, acc.ID)
+	txn := &model.SubsidyTxn{
+		AccountID: acc.ID, ElderID: acc.ID, Month: month, Type: model.TxnFreeze,
+		Amount: -deductible, BalanceAfter: bal, OrderID: o.ID,
+		Note: fmt.Sprintf("freeze for order %d", o.ID), Operator: operator,
+	}
+	txn.ElderID = elder.ID
+	if err := store.CreateSubsidyTxn(ctx, tx, txn); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	o.SubsidyAmount = deductible
+	o.PayableAmount = o.OriginalAmount - deductible
+	o.SubsidyAccountID = acc.ID
+	o.SubsidyTxnID = txn.ID
+	if err := store.SetOrderSubsidy(ctx, tx, o); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return nil
+}
+
+// releaseSubsidy releases the frozen subsidy on a confirmed order back to the
+// account and writes a release transaction. Used by cancel and reject.
+func (s *Service) releaseSubsidy(ctx context.Context, tx store.DBTX, o *model.Order, operator, note string) error {
+	if o.SubsidyAccountID == 0 || o.SubsidyAmount <= 0 {
+		return nil
+	}
+	acc, err := store.GetSubsidyAccountForUpdate(ctx, tx, o.SubsidyAccountID)
+	if err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if err := store.ReleaseSubsidy(ctx, tx, acc.ID, o.SubsidyAmount); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	bal, _ := store.AccountBalanceAfter(ctx, tx, acc.ID)
+	txn := &model.SubsidyTxn{
+		AccountID: acc.ID, ElderID: acc.ElderID, Month: acc.Month, Type: model.TxnRelease,
+		Amount: o.SubsidyAmount, BalanceAfter: bal, OrderID: o.ID, Note: note, Operator: operator,
+	}
+	if err := store.CreateSubsidyTxn(ctx, tx, txn); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if err := store.ClearOrderSubsidy(ctx, tx, o.ID); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	o.SubsidyAmount = 0
+	o.PayableAmount = o.OriginalAmount
+	o.SubsidyAccountID = 0
+	o.SubsidyTxnID = 0
+	return nil
+}
+
 // CancelOrder cancels a pending or confirmed order. If a delivery task exists
-// and is still pending dispatch, it is cancelled too. All within a transaction.
+// and is still pending dispatch, it is cancelled too. Frozen subsidy on a
+// confirmed order is released with a release transaction. All within a transaction.
 func (s *Service) CancelOrder(ctx context.Context, id int64, operator string) (*model.Order, error) {
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
@@ -404,6 +564,10 @@ func (s *Service) CancelOrder(ctx context.Context, id int64, operator string) (*
 			return nil, response.ErrState("delivery already in progress, cannot cancel")
 		}
 		store.CancelTask(ctx, tx, id, operator)
+		// Release any frozen subsidy for this confirmed order.
+		if err := s.releaseSubsidy(ctx, tx, o, operator, fmt.Sprintf("release on cancel order %d", o.ID)); err != nil {
+			return nil, err
+		}
 	}
 	if err := store.SetOrderStatus(ctx, tx, id, o.Status, model.OrderCancelled, operator); err != nil {
 		return nil, response.ErrState("order state changed, please retry")
@@ -454,6 +618,9 @@ func (s *Service) DispatchTask(ctx context.Context, id, personID int64, operator
 }
 
 // SignOff records a sign-off or rejection for a dispatched task within a transaction.
+// On a successful sign-off, any frozen subsidy on the order is converted to used
+// (use transaction); on a rejection, the frozen subsidy is released (release
+// transaction) and does not count as used. All within the same transaction.
 func (s *Service) SignOff(ctx context.Context, sign *model.SignOff, operator string) (*model.SignOff, error) {
 	if !model.IsValidSignMethod(sign.SignMethod) {
 		return nil, response.ErrInvalidParam("sign_method must be face, photo, code or signature")
@@ -482,6 +649,22 @@ func (s *Service) SignOff(ctx context.Context, sign *model.SignOff, operator str
 	if err := store.SetTaskStatus(ctx, tx, sign.TaskID, model.TaskDispatched, taskStatus, operator); err != nil {
 		return nil, response.ErrState("task is not in dispatched state or has already been processed")
 	}
+	// Settle the subsidy on the order: use (signed) or release (rejected).
+	task, _ := store.GetTask(ctx, tx, sign.TaskID)
+	if task != nil {
+		o, err := store.GetOrderForUpdate(ctx, tx, task.OrderID)
+		if err == nil && o.SubsidyAccountID != 0 && o.SubsidyAmount > 0 {
+			if sign.Result == model.SignSigned {
+				if err := s.useSubsidy(ctx, tx, o, operator); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := s.releaseSubsidy(ctx, tx, o, operator, fmt.Sprintf("release on reject order %d", o.ID)); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	if err := store.CreateSignOff(ctx, tx, sign); err != nil {
 		return nil, response.NewBizError(response.CodeDBError, err.Error())
 	}
@@ -490,6 +673,33 @@ func (s *Service) SignOff(ctx context.Context, sign *model.SignOff, operator str
 		return nil, response.NewBizError(response.CodeDBError, err.Error())
 	}
 	return sign, nil
+}
+
+// useSubsidy converts the order's frozen subsidy into used amount on the account
+// and writes a use transaction. Remaining quota is unchanged.
+func (s *Service) useSubsidy(ctx context.Context, tx store.DBTX, o *model.Order, operator string) error {
+	acc, err := store.GetSubsidyAccountForUpdate(ctx, tx, o.SubsidyAccountID)
+	if err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if err := store.UseSubsidy(ctx, tx, acc.ID, o.SubsidyAmount); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	bal, _ := store.AccountBalanceAfter(ctx, tx, acc.ID)
+	txn := &model.SubsidyTxn{
+		AccountID: acc.ID, ElderID: acc.ElderID, Month: acc.Month, Type: model.TxnUse,
+		Amount: o.SubsidyAmount, BalanceAfter: bal, OrderID: o.ID,
+		Note: fmt.Sprintf("use for order %d", o.ID), Operator: operator,
+	}
+	if err := store.CreateSubsidyTxn(ctx, tx, txn); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if err := store.ClearOrderSubsidy(ctx, tx, o.ID); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	o.SubsidyAccountID = 0
+	o.SubsidyTxnID = 0
+	return nil
 }
 
 func (s *Service) GetSignOff(ctx context.Context, taskID int64) (*model.SignOff, error) {
@@ -554,4 +764,247 @@ func ConflictNames(elderTags []model.Tag, dishes []model.Dish) []string {
 		}
 	}
 	return out
+}
+
+// ---------- subsidy rules ----------
+
+func (s *Service) CreateSubsidyRule(ctx context.Context, r *model.SubsidyRule) error {
+	if err := validateSubsidyRule(r); err != nil {
+		return err
+	}
+	if r.Status == 0 {
+		r.Status = model.StatusActive
+	}
+	if err := store.CreateSubsidyRule(ctx, s.db, r); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, s.db, "subsidy_rule", r.ID, "create", r.CreatedBy, r.Name)
+	return nil
+}
+
+func (s *Service) GetSubsidyRule(ctx context.Context, id int64) (*model.SubsidyRule, error) {
+	r, err := store.GetSubsidyRule(ctx, s.db, id)
+	if err != nil {
+		return nil, response.ErrNotFound("subsidy rule not found")
+	}
+	return r, nil
+}
+
+func (s *Service) UpdateSubsidyRule(ctx context.Context, r *model.SubsidyRule) error {
+	if err := validateSubsidyRule(r); err != nil {
+		return err
+	}
+	if err := store.UpdateSubsidyRule(ctx, s.db, r); err != nil {
+		return response.ErrNotFound("subsidy rule not found")
+	}
+	store.LogOp(ctx, s.db, "subsidy_rule", r.ID, "update", r.UpdatedBy, r.Name)
+	return nil
+}
+
+// SetSubsidyRuleStatus enables (status=1) or disables (status=2) a rule.
+func (s *Service) SetSubsidyRuleStatus(ctx context.Context, id int64, status int, operator string) error {
+	if status != model.StatusActive && status != model.StatusDisabled {
+		return response.ErrInvalidParam("status must be 1 (enabled) or 2 (disabled)")
+	}
+	if err := store.SetSubsidyRuleStatus(ctx, s.db, id, status, operator); err != nil {
+		return response.ErrNotFound("subsidy rule not found")
+	}
+	store.LogOp(ctx, s.db, "subsidy_rule", id, "toggle", operator, fmt.Sprintf("status=%d", status))
+	return nil
+}
+
+func (s *Service) ListSubsidyRules(ctx context.Context, area string, tagID int64, status, page, size int) ([]model.SubsidyRule, int64, error) {
+	return store.ListSubsidyRules(ctx, s.db, area, tagID, status, page, size)
+}
+
+func validateSubsidyRule(r *model.SubsidyRule) error {
+	if strings.TrimSpace(r.Name) == "" {
+		return response.ErrInvalidParam("rule name is required")
+	}
+	if r.DeductionPerPortion <= 0 {
+		return response.ErrInvalidParam("deduction_per_portion must be positive")
+	}
+	if r.MonthlyCap <= 0 {
+		return response.ErrInvalidParam("monthly_cap must be positive")
+	}
+	return nil
+}
+
+// ---------- subsidy accounts ----------
+
+// OpenSubsidyAccount opens a monthly subsidy account for an elder. At most one
+// account exists per elder per month (uk_elder_month). If total_amount is not
+// supplied, it is derived from the best matching enabled rule's monthly_cap.
+func (s *Service) OpenSubsidyAccount(ctx context.Context, a *model.SubsidyAccount) error {
+	if a.ElderID == 0 {
+		return response.ErrInvalidParam("elder_id is required")
+	}
+	elder, err := store.GetElder(ctx, s.db, a.ElderID)
+	if err != nil {
+		return response.ErrNotFound("elder not found")
+	}
+	if a.Month == "" {
+		a.Month = monthStr()
+	}
+	if !validMonth(a.Month) {
+		return response.ErrInvalidParam("month must be YYYY-MM")
+	}
+	if a.Status == 0 {
+		a.Status = model.SubsidyAccountActive
+	}
+	if a.TotalAmount <= 0 {
+		// Derive the monthly quota from the best matching enabled rule.
+		rule, err := store.MatchSubsidyRule(ctx, s.db, elder.CommunityArea, elder.TagIDs)
+		if err != nil {
+			return response.NewBizError(response.CodeDBError, err.Error())
+		}
+		if rule == nil {
+			return response.ErrInvalidParam("total_amount is required when no matching enabled rule exists")
+		}
+		a.TotalAmount = rule.MonthlyCap
+	}
+	if err := store.CreateSubsidyAccount(ctx, s.db, a); err != nil {
+		// Duplicate (elder_id, month) -> unique constraint violation.
+		if isDupKey(err) {
+			return response.NewBizError(response.CodeStateConflict, "an account already exists for this elder and month")
+		}
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	bal := a.TotalAmount // remaining at open = total
+	txn := &model.SubsidyTxn{
+		AccountID: a.ID, ElderID: a.ElderID, Month: a.Month, Type: model.TxnOpen,
+		Amount: a.TotalAmount, BalanceAfter: bal, Note: "account opened", Operator: a.CreatedBy,
+	}
+	if err := store.CreateSubsidyTxn(ctx, s.db, txn); err != nil {
+		return response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, s.db, "subsidy_account", a.ID, "open", a.CreatedBy, a.Month)
+	return nil
+}
+
+func (s *Service) GetSubsidyAccount(ctx context.Context, id int64) (*model.SubsidyAccount, error) {
+	a, err := store.GetSubsidyAccount(ctx, s.db, id)
+	if err != nil {
+		return nil, response.ErrNotFound("subsidy account not found")
+	}
+	return a, nil
+}
+
+// AdjustSubsidyAccount applies a signed quota change and writes an adjust txn.
+// A decrease is refused if it would drop the quota below used+frozen.
+func (s *Service) AdjustSubsidyAccount(ctx context.Context, id int64, delta int, note, operator string) (*model.SubsidyAccount, error) {
+	if delta == 0 {
+		return nil, response.ErrInvalidParam("delta must be non-zero")
+	}
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+
+	acc, err := store.GetSubsidyAccountForUpdate(ctx, tx, id)
+	if err != nil {
+		return nil, response.ErrNotFound("subsidy account not found")
+	}
+	if err := store.AdjustSubsidyAccountQuota(ctx, tx, id, delta); err != nil {
+		if errors.Is(err, store.ErrQuotaInsufficient) {
+			return nil, response.NewBizError(response.CodeStateConflict, "quota cannot be reduced below used+frozen amount")
+		}
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	bal, _ := store.AccountBalanceAfter(ctx, tx, id)
+	if note == "" {
+		note = fmt.Sprintf("manual adjust %+d", delta)
+	}
+	txn := &model.SubsidyTxn{
+		AccountID: id, ElderID: acc.ElderID, Month: acc.Month, Type: model.TxnAdjust,
+		Amount: delta, BalanceAfter: bal, Note: note, Operator: operator,
+	}
+	if err := store.CreateSubsidyTxn(ctx, tx, txn); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, s.db, "subsidy_account", id, "adjust", operator, fmt.Sprintf("%+d", delta))
+	updated, _ := store.GetSubsidyAccount(ctx, s.db, id)
+	return updated, nil
+}
+
+// SetSubsidyAccountStatus freezes (status=2) or unfreezes (status=1) an account.
+// A frozen account blocks new orders from using subsidy but preserves history.
+func (s *Service) SetSubsidyAccountStatus(ctx context.Context, id int64, status int, operator string) (*model.SubsidyAccount, error) {
+	if status != model.SubsidyAccountActive && status != model.SubsidyAccountFrozen {
+		return nil, response.ErrInvalidParam("status must be 1 (active) or 2 (frozen)")
+	}
+	if err := store.UpdateSubsidyAccountStatus(ctx, s.db, id, status, operator); err != nil {
+		return nil, response.ErrNotFound("subsidy account not found")
+	}
+	action := "freeze"
+	if status == model.SubsidyAccountActive {
+		action = "unfreeze"
+	}
+	store.LogOp(ctx, s.db, "subsidy_account", id, action, operator, "")
+	updated, _ := store.GetSubsidyAccount(ctx, s.db, id)
+	return updated, nil
+}
+
+func (s *Service) ListSubsidyAccounts(ctx context.Context, elderID int64, month string, status, page, size int) ([]model.SubsidyAccount, int64, error) {
+	return store.ListSubsidyAccounts(ctx, s.db, elderID, month, status, page, size)
+}
+
+// ---------- subsidy transactions ----------
+
+func (s *Service) ListSubsidyTxns(ctx context.Context, accountID, elderID int64, month, txnType string, page, size int) ([]model.SubsidyTxn, int64, error) {
+	return store.ListSubsidyTxns(ctx, s.db, accountID, elderID, month, txnType, page, size)
+}
+
+// SubsidyTxnMonthlySummary aggregates transactions by type for a month.
+func (s *Service) SubsidyTxnMonthlySummary(ctx context.Context, elderID int64, month string) (model.SubsidyTxnSummary, error) {
+	if !validMonth(month) {
+		return model.SubsidyTxnSummary{}, response.ErrInvalidParam("month must be YYYY-MM")
+	}
+	items, err := store.SummarizeSubsidyTxns(ctx, s.db, elderID, month)
+	if err != nil {
+		return model.SubsidyTxnSummary{}, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return model.SubsidyTxnSummary{Month: month, Items: items}, nil
+}
+
+// ---------- subsidy stats ----------
+
+func (s *Service) StatsSubsidyMonthlyUsage(ctx context.Context, month string) (model.SubsidyMonthlyUsage, error) {
+	if month == "" {
+		month = monthStr()
+	}
+	if !validMonth(month) {
+		return model.SubsidyMonthlyUsage{}, response.ErrInvalidParam("month must be YYYY-MM")
+	}
+	u, err := store.StatsSubsidyMonthlyUsage(ctx, s.db, month)
+	if err != nil {
+		return model.SubsidyMonthlyUsage{}, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return u, nil
+}
+
+func (s *Service) StatsSubsidyAdjustments(ctx context.Context, month string) (model.SubsidyAdjustmentStat, error) {
+	if month == "" {
+		month = monthStr()
+	}
+	if !validMonth(month) {
+		return model.SubsidyAdjustmentStat{}, response.ErrInvalidParam("month must be YYYY-MM")
+	}
+	st, err := store.StatsSubsidyAdjustments(ctx, s.db, month)
+	if err != nil {
+		return model.SubsidyAdjustmentStat{}, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return st, nil
+}
+
+// isDupKey reports whether err is a MySQL duplicate-key (1062) error.
+func isDupKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "Error 1062")
 }

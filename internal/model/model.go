@@ -30,6 +30,21 @@ const (
 	SignRejected = "rejected"
 )
 
+// Subsidy account statuses.
+const (
+	SubsidyAccountActive = 1 // account usable for new orders
+	SubsidyAccountFrozen = 2 // account frozen; new orders cannot use subsidy
+)
+
+// Subsidy transaction types.
+const (
+	TxnOpen    = "open"    // account opened with initial quota
+	TxnAdjust  = "adjust"  // manual quota adjustment
+	TxnFreeze  = "freeze"  // confirm order: reserve subsidy
+	TxnRelease = "release" // cancel/reject: restore frozen subsidy
+	TxnUse     = "use"     // sign-off: convert frozen to used
+)
+
 // Meal types.
 var MealTypes = []string{"breakfast", "lunch", "dinner"}
 
@@ -91,6 +106,7 @@ type Menu struct {
 	ServeDate  string     `json:"serve_date"`
 	MealType   string     `json:"meal_type"`
 	Status     int        `json:"status"`
+	UnitPrice  int        `json:"unit_price"` // price per portion in cents
 	Dishes     []Dish     `json:"dishes,omitempty"`
 	CreatedBy  string     `json:"created_by"`
 	CreatedAt  time.Time  `json:"created_at"`
@@ -99,18 +115,24 @@ type Menu struct {
 }
 
 type Order struct {
-	ID        int64     `json:"id"`
-	ElderID   int64     `json:"elder_id"`
-	MenuID    int64     `json:"menu_id"`
-	ServeDate string    `json:"serve_date"`
-	MealType  string    `json:"meal_type"`
-	Portions  int       `json:"portions"`
-	Status    string    `json:"status"`
-	Note      string    `json:"note"`
-	CreatedBy string    `json:"created_by"`
-	UpdatedBy string    `json:"updated_by"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID               int64     `json:"id"`
+	ElderID          int64     `json:"elder_id"`
+	MenuID           int64     `json:"menu_id"`
+	ServeDate        string    `json:"serve_date"`
+	MealType         string    `json:"meal_type"`
+	Portions         int       `json:"portions"`
+	Status           string    `json:"status"`
+	Note             string    `json:"note"`
+	UnitPrice        int       `json:"unit_price"`         // snapshot of menu unit price in cents
+	OriginalAmount   int       `json:"original_amount"`    // order original amount in cents
+	SubsidyAmount    int       `json:"subsidy_amount"`     // subsidy deduction amount in cents
+	PayableAmount    int       `json:"payable_amount"`     // payable amount in cents (original - subsidy)
+	SubsidyAccountID int64     `json:"subsidy_account_id"` // subsidy account used, 0 if none
+	SubsidyTxnID     int64     `json:"subsidy_txn_id"`     // freeze txn id, 0 if none
+	CreatedBy        string    `json:"created_by"`
+	UpdatedBy        string    `json:"updated_by"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // OrderDetail is an order joined with elder / task info for list queries.
@@ -191,4 +213,92 @@ type AreaSummary struct {
 	CommunityArea string `json:"community_area"`
 	Orders        int    `json:"orders"`
 	Portions      int    `json:"portions"`
+}
+
+// ---------- subsidy module (iteration 3) ----------
+
+// SubsidyRule configures, per community area and dietary tag, how many cents
+// each portion is subsidized and the monthly cap per elder. All amounts in cents.
+type SubsidyRule struct {
+	ID                  int64     `json:"id"`
+	Name                string    `json:"name"`
+	CommunityArea       string    `json:"community_area"`        // empty matches all areas
+	TagID               int64     `json:"tag_id"`                // 0 matches all tags / no-tag elders
+	DeductionPerPortion int       `json:"deduction_per_portion"` // cents per portion
+	MonthlyCap          int       `json:"monthly_cap"`           // monthly cap per elder in cents
+	Status              int       `json:"status"`                // 1=enabled, 2=disabled
+	CreatedBy           string    `json:"created_by"`
+	UpdatedBy           string    `json:"updated_by"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// SubsidyAccount is an elder's monthly subsidy account. At most one active
+// account exists per elder per month (enforced by uk_elder_month). The
+// remaining spendable quota is total_amount - used_amount - frozen_amount.
+type SubsidyAccount struct {
+	ID           int64     `json:"id"`
+	ElderID      int64     `json:"elder_id"`
+	Month        string    `json:"month"`         // YYYY-MM
+	TotalAmount  int       `json:"total_amount"`  // monthly quota in cents
+	UsedAmount   int       `json:"used_amount"`   // signed-off consumption in cents
+	FrozenAmount int       `json:"frozen_amount"` // reserved by confirmed orders in cents
+	Status       int       `json:"status"`        // 1=active, 2=frozen
+	CreatedBy    string    `json:"created_by"`
+	UpdatedBy    string    `json:"updated_by"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+
+	// Computed (not stored) fields for convenience in responses.
+	ElderName     string `json:"elder_name,omitempty"`
+	CommunityArea string `json:"community_area,omitempty"`
+	Remaining     int    `json:"remaining,omitempty"`
+}
+
+// SubsidyTxn records a single quota change on an account (流水).
+type SubsidyTxn struct {
+	ID           int64     `json:"id"`
+	AccountID    int64     `json:"account_id"`
+	ElderID      int64     `json:"elder_id"`
+	Month        string    `json:"month"`
+	Type         string    `json:"type"`          // open|adjust|freeze|release|use
+	Amount       int       `json:"amount"`        // cents, signed per type
+	BalanceAfter int       `json:"balance_after"` // remaining quota snapshot after txn
+	OrderID      int64     `json:"order_id,omitempty"`
+	Note         string    `json:"note,omitempty"`
+	Operator     string    `json:"operator"`
+	CreatedAt    time.Time `json:"created_at"`
+
+	// Computed (not stored) join field.
+	ElderName string `json:"elder_name,omitempty"`
+}
+
+// SubsidyMonthlyUsage is the monthly subsidy usage rate across accounts.
+type SubsidyMonthlyUsage struct {
+	Month        string  `json:"month"`
+	AccountCount int     `json:"account_count"`
+	TotalQuota   int     `json:"total_quota"`  // sum of total_amount in cents
+	TotalUsed    int     `json:"total_used"`   // sum of used_amount in cents
+	TotalFrozen  int     `json:"total_frozen"` // sum of frozen_amount in cents
+	UsageRate    float64 `json:"usage_rate"`   // total_used / total_quota
+}
+
+// SubsidyAdjustmentStat summarizes manual (abnormal) quota adjustments.
+type SubsidyAdjustmentStat struct {
+	Month           string `json:"month"`
+	AdjustmentCount int    `json:"adjustment_count"` // all adjust txns
+	ReductionCount  int    `json:"reduction_count"`  // adjust txns that decreased quota
+	IncreaseCount   int    `json:"increase_count"`   // adjust txns that increased quota
+	NetAmount       int    `json:"net_amount"`       // sum of adjust amounts in cents
+}
+
+// SubsidyTxnSummary is the monthly aggregation of transactions by type.
+type SubsidyTxnSummary struct {
+	Month string         `json:"month"`
+	Items []TxnTypeCount `json:"items"`
+}
+type TxnTypeCount struct {
+	Type   string `json:"type"`
+	Count  int    `json:"count"`
+	Amount int    `json:"amount"` // sum of signed amounts in cents
 }

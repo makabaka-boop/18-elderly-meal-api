@@ -64,5 +64,28 @@ func New(h *handler.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/stats/delivery-completion", h.StatsDeliveryCompletion)
 	mux.HandleFunc("GET /api/v1/stats/area-summary", h.StatsAreaSummary)
 
+	// subsidy rules
+	mux.HandleFunc("POST /api/v1/subsidy/rules", h.CreateSubsidyRule)
+	mux.HandleFunc("GET /api/v1/subsidy/rules", h.ListSubsidyRules)
+	mux.HandleFunc("GET /api/v1/subsidy/rules/{id}", h.GetSubsidyRule)
+	mux.HandleFunc("PUT /api/v1/subsidy/rules/{id}", h.UpdateSubsidyRule)
+	mux.HandleFunc("POST /api/v1/subsidy/rules/{id}/toggle", h.ToggleSubsidyRule)
+
+	// subsidy accounts
+	mux.HandleFunc("POST /api/v1/subsidy/accounts", h.OpenSubsidyAccount)
+	mux.HandleFunc("GET /api/v1/subsidy/accounts", h.ListSubsidyAccounts)
+	mux.HandleFunc("GET /api/v1/subsidy/accounts/{id}", h.GetSubsidyAccount)
+	mux.HandleFunc("POST /api/v1/subsidy/accounts/{id}/adjust", h.AdjustSubsidyAccount)
+	mux.HandleFunc("POST /api/v1/subsidy/accounts/{id}/freeze", h.FreezeSubsidyAccount)
+	mux.HandleFunc("POST /api/v1/subsidy/accounts/{id}/unfreeze", h.UnfreezeSubsidyAccount)
+
+	// subsidy transactions
+	mux.HandleFunc("GET /api/v1/subsidy/txns", h.ListSubsidyTxns)
+	mux.HandleFunc("GET /api/v1/subsidy/txns/summary", h.SubsidyTxnMonthlySummary)
+
+	// subsidy stats
+	mux.HandleFunc("GET /api/v1/subsidy/stats/monthly-usage", h.StatsSubsidyMonthlyUsage)
+	mux.HandleFunc("GET /api/v1/subsidy/stats/adjustments", h.StatsSubsidyAdjustments)
+
 	return middleware.Recover(middleware.CORS(middleware.Logger(mux)))
 }
