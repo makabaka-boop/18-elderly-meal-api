@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
+
 	"elderly-meal-api/internal/migrate"
 	"elderly-meal-api/internal/model"
 	"elderly-meal-api/internal/response"
@@ -17,6 +19,7 @@ import (
 var tableNames = []string{
 	"sign_offs", "delivery_tasks", "orders", "dish_tags", "dishes",
 	"menus", "elder_tags", "elders", "delivery_persons", "dietary_tags", "operation_logs",
+	"generation_logs", "plan_meals", "meal_plans",
 }
 
 func setupService(t *testing.T) *service.Service {

@@ -451,6 +451,106 @@ func (h *Handler) StatsAreaSummary(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, res)
 }
 
+func (h *Handler) StatsMealPlans(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.StatsMealPlans(r.Context())
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
+// ---------- recurring meal plans (iteration 1) ----------
+
+func (h *Handler) CreateMealPlan(w http.ResponseWriter, r *http.Request) {
+	var p model.Plan
+	if !h.parseJSON(w, r, &p) {
+		return
+	}
+	p.CreatedBy = middleware.Operator(r)
+	p.UpdatedBy = p.CreatedBy
+	if err := h.svc.CreatePlan(r.Context(), &p); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, p)
+}
+
+func (h *Handler) GetMealPlan(w http.ResponseWriter, r *http.Request) {
+	p, err := h.svc.GetPlan(r.Context(), pathID(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, p)
+}
+
+func (h *Handler) UpdateMealPlan(w http.ResponseWriter, r *http.Request) {
+	var p model.Plan
+	if !h.parseJSON(w, r, &p) {
+		return
+	}
+	p.ID = pathID(r)
+	p.UpdatedBy = middleware.Operator(r)
+	if err := h.svc.UpdatePlan(r.Context(), &p); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, p)
+}
+
+func (h *Handler) PauseMealPlan(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.PausePlan(r.Context(), pathID(r), middleware.Operator(r)); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, map[string]string{"status": "paused"})
+}
+
+func (h *Handler) ResumeMealPlan(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.ResumePlan(r.Context(), pathID(r), middleware.Operator(r)); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, map[string]string{"status": "active"})
+}
+
+func (h *Handler) ArchiveMealPlan(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.ArchivePlan(r.Context(), pathID(r), middleware.Operator(r)); err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, map[string]string{"status": "archived"})
+}
+
+func (h *Handler) ListMealPlans(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := h.page(r)
+	f := store.PlanFilter{
+		ElderID: atoi64(q.Get("elder_id")),
+		Status:  q.Get("status"),
+	}
+	items, total, err := h.svc.ListPlans(r.Context(), f, page, size)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.Page(w, items, total, page, size)
+}
+
+func (h *Handler) GenerateMealPlans(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ServeDate string `json:"serve_date"`
+	}
+	_ = h.parseJSON(w, r, &body)
+	res, err := h.svc.GenerateForDate(r.Context(), body.ServeDate, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
 // ---------- health ----------
 
 func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {

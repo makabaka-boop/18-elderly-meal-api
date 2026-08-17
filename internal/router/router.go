@@ -51,6 +51,16 @@ func New(h *handler.Handler) http.Handler {
 	mux.HandleFunc("POST /api/v1/orders/{id}/confirm", h.ConfirmOrder)
 	mux.HandleFunc("POST /api/v1/orders/{id}/cancel", h.CancelOrder)
 
+	// recurring meal plans (iteration 1)
+	mux.HandleFunc("POST /api/v1/meal-plans", h.CreateMealPlan)
+	mux.HandleFunc("GET /api/v1/meal-plans", h.ListMealPlans)
+	mux.HandleFunc("GET /api/v1/meal-plans/{id}", h.GetMealPlan)
+	mux.HandleFunc("PUT /api/v1/meal-plans/{id}", h.UpdateMealPlan)
+	mux.HandleFunc("DELETE /api/v1/meal-plans/{id}", h.ArchiveMealPlan)
+	mux.HandleFunc("POST /api/v1/meal-plans/{id}/pause", h.PauseMealPlan)
+	mux.HandleFunc("POST /api/v1/meal-plans/{id}/resume", h.ResumeMealPlan)
+	mux.HandleFunc("POST /api/v1/meal-plans/generate", h.GenerateMealPlans)
+
 	// delivery tasks & sign-offs
 	mux.HandleFunc("GET /api/v1/tasks", h.ListTasks)
 	mux.HandleFunc("GET /api/v1/tasks/{id}", h.GetTask)
@@ -63,6 +73,7 @@ func New(h *handler.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/stats/pending-tasks", h.StatsPendingTasks)
 	mux.HandleFunc("GET /api/v1/stats/delivery-completion", h.StatsDeliveryCompletion)
 	mux.HandleFunc("GET /api/v1/stats/area-summary", h.StatsAreaSummary)
+	mux.HandleFunc("GET /api/v1/stats/meal-plans", h.StatsMealPlans)
 
 	return middleware.Recover(middleware.CORS(middleware.Logger(mux)))
 }

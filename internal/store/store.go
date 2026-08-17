@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"elderly-meal-api/internal/model"
@@ -249,12 +251,14 @@ func CreateMenu(ctx context.Context, q DBTX, m *model.Menu) error {
 func GetMenu(ctx context.Context, q DBTX, id int64) (*model.Menu, error) {
 	m := &model.Menu{}
 	var archived sql.NullTime
+	var serveDate dateStr
 	err := q.QueryRowContext(ctx,
 		`SELECT id, serve_date, meal_type, status, created_by, created_at, updated_at, archived_at FROM menus WHERE id=?`, id).
-		Scan(&m.ID, &m.ServeDate, &m.MealType, &m.Status, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &archived)
+		Scan(&m.ID, &serveDate, &m.MealType, &m.Status, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &archived)
 	if err != nil {
 		return nil, err
 	}
+	m.ServeDate = serveDate.String()
 	m.ArchivedAt = archivedTime(archived)
 	m.Dishes, _ = menuDishes(ctx, q, m.ID)
 	return m, nil
@@ -322,9 +326,11 @@ func ListMenus(ctx context.Context, q DBTX, date, mealType string, status, page,
 	for rows.Next() {
 		var m model.Menu
 		var ar sql.NullTime
-		if err := rows.Scan(&m.ID, &m.ServeDate, &m.MealType, &m.Status, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &ar); err != nil {
+		var serveDate dateStr
+		if err := rows.Scan(&m.ID, &serveDate, &m.MealType, &m.Status, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &ar); err != nil {
 			return nil, 0, err
 		}
+		m.ServeDate = serveDate.String()
 		m.ArchivedAt = archivedTime(ar)
 		out = append(out, m)
 	}
@@ -464,24 +470,28 @@ func CreateOrder(ctx context.Context, q DBTX, o *model.Order) error {
 
 func GetOrder(ctx context.Context, q DBTX, id int64) (*model.Order, error) {
 	o := &model.Order{}
+	var serveDate dateStr
 	err := q.QueryRowContext(ctx,
 		`SELECT id, elder_id, menu_id, serve_date, meal_type, portions, status, note, created_by, updated_by, created_at, updated_at FROM orders WHERE id=?`, id).
-		Scan(&o.ID, &o.ElderID, &o.MenuID, &o.ServeDate, &o.MealType, &o.Portions, &o.Status, &o.Note, &o.CreatedBy, &o.UpdatedBy, &o.CreatedAt, &o.UpdatedAt)
+		Scan(&o.ID, &o.ElderID, &o.MenuID, &serveDate, &o.MealType, &o.Portions, &o.Status, &o.Note, &o.CreatedBy, &o.UpdatedBy, &o.CreatedAt, &o.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
+	o.ServeDate = serveDate.String()
 	return o, nil
 }
 
 // GetOrderForUpdate reads an order with a row lock for use inside a transaction.
 func GetOrderForUpdate(ctx context.Context, q DBTX, id int64) (*model.Order, error) {
 	o := &model.Order{}
+	var serveDate dateStr
 	err := q.QueryRowContext(ctx,
 		`SELECT id, elder_id, menu_id, serve_date, meal_type, portions, status, note, created_by, updated_by, created_at, updated_at FROM orders WHERE id=? FOR UPDATE`, id).
-		Scan(&o.ID, &o.ElderID, &o.MenuID, &o.ServeDate, &o.MealType, &o.Portions, &o.Status, &o.Note, &o.CreatedBy, &o.UpdatedBy, &o.CreatedAt, &o.UpdatedAt)
+		Scan(&o.ID, &o.ElderID, &o.MenuID, &serveDate, &o.MealType, &o.Portions, &o.Status, &o.Note, &o.CreatedBy, &o.UpdatedBy, &o.CreatedAt, &o.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
+	o.ServeDate = serveDate.String()
 	return o, nil
 }
 
@@ -560,11 +570,13 @@ func ListOrders(ctx context.Context, q DBTX, f OrderFilter, page, size int) ([]m
 		var taskID sql.NullInt64
 		var taskStatus sql.NullString
 		var dpID sql.NullInt64
-		if err := rows.Scan(&d.ID, &d.ElderID, &d.MenuID, &d.ServeDate, &d.MealType, &d.Portions, &d.Status, &d.Note,
+		var serveDate dateStr
+		if err := rows.Scan(&d.ID, &d.ElderID, &d.MenuID, &serveDate, &d.MealType, &d.Portions, &d.Status, &d.Note,
 			&d.CreatedBy, &d.UpdatedBy, &d.CreatedAt, &d.UpdatedAt,
 			&elderName, &area, &taskID, &taskStatus, &dpID); err != nil {
 			return nil, 0, err
 		}
+		d.ServeDate = serveDate.String()
 		d.ElderName = elderName.String
 		d.CommunityArea = area.String
 		d.TaskID = taskID.Int64
@@ -789,4 +801,335 @@ func archivedTime(n sql.NullTime) *time.Time {
 		return &n.Time
 	}
 	return nil
+}
+
+// dateStr scans a DATE column value into a clean "YYYY-MM-DD" string.
+//
+// With parseTime=true the go-sql-driver returns DATE columns as time.Time, and
+// database/sql formats time.Time -> *string as RFC3339 ("2026-08-17T00:00:00+08:00"),
+// which MySQL strict mode then rejects when round-tripped back into a DATE column.
+// Scanning through dateStr normalizes to the plain date form regardless of how the
+// driver delivered the value.
+type dateStr struct {
+	v   string
+	set bool
+}
+
+func (d *dateStr) Scan(value any) error {
+	if value == nil {
+		d.set = false
+		return nil
+	}
+	switch t := value.(type) {
+	case time.Time:
+		d.v = t.Format("2006-01-02")
+	case []byte:
+		d.v = string(t)
+	case string:
+		d.v = t
+	default:
+		return fmt.Errorf("dateStr: unsupported column type %T", value)
+	}
+	d.set = true
+	return nil
+}
+
+func (d *dateStr) String() string {
+	if d.set {
+		return d.v
+	}
+	return ""
+}
+
+// ---------- meal plans ----------
+
+func CreatePlan(ctx context.Context, q DBTX, p *model.Plan) error {
+	res, err := q.ExecContext(ctx,
+		`INSERT INTO meal_plans (elder_id, effective_date, end_date, weekdays, default_note, status, created_by, updated_by) VALUES (?,?,?,?,?,?,?,?)`,
+		p.ElderID, p.EffectiveDate, p.EndDate, model.JoinWeekdays(p.Weekdays), p.DefaultNote, p.Status, p.CreatedBy, p.UpdatedBy)
+	if err != nil {
+		return err
+	}
+	p.ID, _ = res.LastInsertId()
+	return replacePlanMeals(ctx, q, p.ID, p.Meals)
+}
+
+func GetPlan(ctx context.Context, q DBTX, id int64) (*model.Plan, error) {
+	p := &model.Plan{}
+	var archived sql.NullTime
+	var eff, end, weekdays dateStr
+	err := q.QueryRowContext(ctx,
+		`SELECT id, elder_id, effective_date, end_date, weekdays, default_note, status, created_by, updated_by, created_at, updated_at, archived_at
+		 FROM meal_plans WHERE id=?`, id).
+		Scan(&p.ID, &p.ElderID, &eff, &end, &weekdays, &p.DefaultNote, &p.Status, &p.CreatedBy, &p.UpdatedBy, &p.CreatedAt, &p.UpdatedAt, &archived)
+	if err != nil {
+		return nil, err
+	}
+	p.EffectiveDate = eff.String()
+	p.EndDate = end.String()
+	p.Weekdays = model.ParseWeekdays(weekdays.String())
+	p.ArchivedAt = archivedTime(archived)
+	p.Meals, _ = planMeals(ctx, q, p.ID)
+	return p, nil
+}
+
+func UpdatePlan(ctx context.Context, q DBTX, p *model.Plan) error {
+	_, err := q.ExecContext(ctx,
+		`UPDATE meal_plans SET elder_id=?, effective_date=?, end_date=?, weekdays=?, default_note=?, updated_by=? WHERE id=? AND archived_at IS NULL`,
+		p.ElderID, p.EffectiveDate, p.EndDate, model.JoinWeekdays(p.Weekdays), p.DefaultNote, p.UpdatedBy, p.ID)
+	if err != nil {
+		return err
+	}
+	return replacePlanMeals(ctx, q, p.ID, p.Meals)
+}
+
+// SetPlanStatus transitions a plan's status with a guard on the expected prior
+// status. Returns ErrNoRow if the row is not in the expected state (or not found).
+func SetPlanStatus(ctx context.Context, q DBTX, id int64, from, to, operator string) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE meal_plans SET status=?, updated_by=? WHERE id=? AND status=? AND archived_at IS NULL`,
+		to, operator, id, from)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNoRow
+	}
+	return nil
+}
+
+func ArchivePlan(ctx context.Context, q DBTX, id int64, operator string) error {
+	res, err := q.ExecContext(ctx, `UPDATE meal_plans SET archived_at=NOW(), updated_by=? WHERE id=? AND archived_at IS NULL`, operator, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNoRow
+	}
+	return nil
+}
+
+type PlanFilter struct {
+	ElderID int64
+	Status  string
+}
+
+func ListPlans(ctx context.Context, q DBTX, f PlanFilter, page, size int) ([]model.Plan, int64, error) {
+	where := "WHERE archived_at IS NULL"
+	args := []any{}
+	if f.ElderID != 0 {
+		where += " AND elder_id=?"
+		args = append(args, f.ElderID)
+	}
+	if f.Status != "" {
+		where += " AND status=?"
+		args = append(args, f.Status)
+	}
+	var total int64
+	if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM meal_plans "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, size, (page-1)*size)
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, elder_id, effective_date, end_date, weekdays, default_note, status, created_by, updated_by, created_at, updated_at, archived_at
+		 FROM meal_plans `+where+` ORDER BY id DESC LIMIT ? OFFSET ?`, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []model.Plan{}
+	for rows.Next() {
+		var p model.Plan
+		var ar sql.NullTime
+		var eff, end, weekdays dateStr
+		if err := rows.Scan(&p.ID, &p.ElderID, &eff, &end, &weekdays, &p.DefaultNote, &p.Status, &p.CreatedBy, &p.UpdatedBy, &p.CreatedAt, &p.UpdatedAt, &ar); err != nil {
+			return nil, 0, err
+		}
+		p.EffectiveDate = eff.String()
+		p.EndDate = end.String()
+		p.Weekdays = model.ParseWeekdays(weekdays.String())
+		p.ArchivedAt = archivedTime(ar)
+		out = append(out, p)
+	}
+	return out, total, nil
+}
+
+// ListActivePlansForDate returns active, non-archived plans whose date range
+// covers the given date. Weekday matching is left to the caller.
+func ListActivePlansForDate(ctx context.Context, q DBTX, date string) ([]model.Plan, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, elder_id, effective_date, end_date, weekdays, default_note, status, created_by, updated_by, created_at, updated_at, archived_at
+		 FROM meal_plans
+		 WHERE status=? AND archived_at IS NULL AND effective_date <= ? AND end_date >= ?`,
+		model.PlanActive, date, date)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Plan{}
+	for rows.Next() {
+		var p model.Plan
+		var ar sql.NullTime
+		var eff, end, weekdays dateStr
+		if err := rows.Scan(&p.ID, &p.ElderID, &eff, &end, &weekdays, &p.DefaultNote, &p.Status, &p.CreatedBy, &p.UpdatedBy, &p.CreatedAt, &p.UpdatedAt, &ar); err != nil {
+			return nil, err
+		}
+		p.EffectiveDate = eff.String()
+		p.EndDate = end.String()
+		p.Weekdays = model.ParseWeekdays(weekdays.String())
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// ListActivePlansInRange returns active, non-archived plans overlapping [start, end].
+func ListActivePlansInRange(ctx context.Context, q DBTX, start, end string) ([]model.Plan, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, elder_id, effective_date, end_date, weekdays, default_note, status, created_by, updated_by, created_at, updated_at, archived_at
+		 FROM meal_plans
+		 WHERE status=? AND archived_at IS NULL AND end_date >= ? AND effective_date <= ?`,
+		model.PlanActive, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Plan{}
+	for rows.Next() {
+		var p model.Plan
+		var ar sql.NullTime
+		var eff, end2, weekdays dateStr
+		if err := rows.Scan(&p.ID, &p.ElderID, &eff, &end2, &weekdays, &p.DefaultNote, &p.Status, &p.CreatedBy, &p.UpdatedBy, &p.CreatedAt, &p.UpdatedAt, &ar); err != nil {
+			return nil, err
+		}
+		p.EffectiveDate = eff.String()
+		p.EndDate = end2.String()
+		p.Weekdays = model.ParseWeekdays(weekdays.String())
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func planMeals(ctx context.Context, q DBTX, planID int64) ([]model.PlanMeal, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, plan_id, meal_type, portions, note, created_at FROM plan_meals WHERE plan_id=? ORDER BY id`, planID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.PlanMeal{}
+	for rows.Next() {
+		var m model.PlanMeal
+		if err := rows.Scan(&m.ID, &m.PlanID, &m.MealType, &m.Portions, &m.Note, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// PlanMealsForIDs returns meals for a set of plan IDs in one query, keyed by plan ID.
+func PlanMealsForIDs(ctx context.Context, q DBTX, planIDs []int64) (map[int64][]model.PlanMeal, error) {
+	out := map[int64][]model.PlanMeal{}
+	if len(planIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(planIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(planIDs))
+	for _, id := range planIDs {
+		args = append(args, id)
+	}
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, plan_id, meal_type, portions, note, created_at FROM plan_meals WHERE plan_id IN (`+placeholders+`) ORDER BY id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m model.PlanMeal
+		if err := rows.Scan(&m.ID, &m.PlanID, &m.MealType, &m.Portions, &m.Note, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out[m.PlanID] = append(out[m.PlanID], m)
+	}
+	return out, nil
+}
+
+func replacePlanMeals(ctx context.Context, q DBTX, planID int64, meals []model.PlanMeal) error {
+	if _, err := q.ExecContext(ctx, `DELETE FROM plan_meals WHERE plan_id=?`, planID); err != nil {
+		return err
+	}
+	for _, m := range meals {
+		res, err := q.ExecContext(ctx,
+			`INSERT INTO plan_meals (plan_id, meal_type, portions, note) VALUES (?,?,?,?)`,
+			planID, m.MealType, m.Portions, m.Note)
+		if err != nil {
+			return err
+		}
+		m.ID, _ = res.LastInsertId()
+		m.PlanID = planID
+	}
+	return nil
+}
+
+// ---------- generation logs ----------
+
+// GetGenLog returns the existing generation log for (plan, date, meal), or
+// (nil, nil) when none exists.
+func GetGenLog(ctx context.Context, q DBTX, planID int64, serveDate, mealType string) (*model.GenerationLog, error) {
+	g := &model.GenerationLog{}
+	var orderID sql.NullInt64
+	var sd dateStr
+	err := q.QueryRowContext(ctx,
+		`SELECT id, batch_id, plan_id, serve_date, meal_type, result, reason, order_id, created_at
+		 FROM generation_logs WHERE plan_id=? AND serve_date=? AND meal_type=?`,
+		planID, serveDate, mealType).
+		Scan(&g.ID, &g.BatchID, &g.PlanID, &sd, &g.MealType, &g.Result, &g.Reason, &orderID, &g.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	g.ServeDate = sd.String()
+	g.OrderID = orderID.Int64
+	return g, nil
+}
+
+// DeleteGenLog removes the log row for (plan, date, meal). Used to clear a prior
+// skipped/failed attempt before recording a retry's outcome.
+func DeleteGenLog(ctx context.Context, q DBTX, planID int64, serveDate, mealType string) error {
+	_, err := q.ExecContext(ctx,
+		`DELETE FROM generation_logs WHERE plan_id=? AND serve_date=? AND meal_type=?`,
+		planID, serveDate, mealType)
+	return err
+}
+
+func CreateGenLog(ctx context.Context, q DBTX, g *model.GenerationLog) error {
+	var orderID any
+	if g.OrderID != 0 {
+		orderID = g.OrderID
+	}
+	res, err := q.ExecContext(ctx,
+		`INSERT INTO generation_logs (batch_id, plan_id, serve_date, meal_type, result, reason, order_id) VALUES (?,?,?,?,?,?,?)`,
+		g.BatchID, g.PlanID, g.ServeDate, g.MealType, g.Result, g.Reason, orderID)
+	if err != nil {
+		return err
+	}
+	g.ID, _ = res.LastInsertId()
+	return nil
+}
+
+// ---------- plan stats ----------
+
+// CountActivePlans returns the number of active, non-archived plans that have not
+// yet ended on or after the given date.
+func CountActivePlans(ctx context.Context, q DBTX, date string) (int64, error) {
+	var n int64
+	err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM meal_plans WHERE status=? AND archived_at IS NULL AND end_date >= ?`,
+		model.PlanActive, date).Scan(&n)
+	return n, err
 }

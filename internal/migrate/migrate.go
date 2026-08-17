@@ -3,21 +3,40 @@ package migrate
 import (
 	"context"
 	"database/sql"
-	_ "embed"
+	"embed"
 	"fmt"
+	"io/fs"
+	"sort"
 	"strings"
 )
 
-//go:embed 0001_init.sql
-var schema string
+//go:embed *.sql
+var schemaFS embed.FS
 
-// Run executes the embedded migration SQL against the database. Statements are
-// split on a semicolon followed by a newline so the DSN may use multiStatements
-// or not.
+// Run executes all embedded migration SQL files (in filename order) against the
+// database. Statements are split on a semicolon followed by a newline so the DSN
+// may use multiStatements or not.
 func Run(ctx context.Context, db *sql.DB) error {
-	for _, stmt := range splitStatements(schema) {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("migration failed: %w", err)
+	entries, err := fs.ReadDir(schemaFS, ".")
+	if err != nil {
+		return fmt.Errorf("read migrations: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		content, err := fs.ReadFile(schemaFS, name)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", name, err)
+		}
+		for _, stmt := range splitStatements(string(content)) {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration %s failed: %w", name, err)
+			}
 		}
 	}
 	return nil
