@@ -411,6 +411,166 @@ func (h *Handler) GetSignOff(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, so)
 }
 
+// ---------- delivery batches ----------
+
+func (h *Handler) CreateBatch(w http.ResponseWriter, r *http.Request) {
+	var b model.DeliveryBatch
+	if !h.parseJSON(w, r, &b) {
+		return
+	}
+	b.CreatedBy = middleware.Operator(r)
+	b.UpdatedBy = b.CreatedBy
+	res, err := h.svc.CreateBatch(r.Context(), &b)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
+func (h *Handler) GetBatch(w http.ResponseWriter, r *http.Request) {
+	b, err := h.svc.GetBatch(r.Context(), pathID(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) ListBatches(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := h.page(r)
+	f := store.BatchFilter{
+		ServeDate:        q.Get("serve_date"),
+		MealType:         q.Get("meal_type"),
+		CommunityArea:    q.Get("community_area"),
+		DeliveryPersonID: atoi64(q.Get("delivery_person_id")),
+		Status:           q.Get("status"),
+	}
+	items, total, err := h.svc.ListBatches(r.Context(), f, page, size)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.Page(w, items, total, page, size)
+}
+
+func (h *Handler) ListEligibleBatchTasks(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := h.page(r)
+	items, total, err := h.svc.ListEligibleBatchTasks(r.Context(), q.Get("serve_date"), q.Get("meal_type"), q.Get("community_area"), page, size)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.Page(w, items, total, page, size)
+}
+
+func (h *Handler) AddBatchTask(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TaskID int64 `json:"task_id"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	b, err := h.svc.AddBatchTask(r.Context(), pathID(r), body.TaskID, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) RemoveBatchTask(w http.ResponseWriter, r *http.Request) {
+	taskID := atoi64(r.PathValue("task_id"))
+	b, err := h.svc.RemoveBatchTask(r.Context(), pathID(r), taskID, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) ReorderBatchTasks(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TaskIDs []int64 `json:"task_ids"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	b, err := h.svc.ReorderBatchTasks(r.Context(), pathID(r), body.TaskIDs, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) SetBatchRouteNodes(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Nodes []model.RouteNode `json:"nodes"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	b, err := h.svc.SetBatchRouteNodes(r.Context(), pathID(r), body.Nodes, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) AssignBatchPerson(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DeliveryPersonID int64 `json:"delivery_person_id"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	b, err := h.svc.AssignBatchPerson(r.Context(), pathID(r), body.DeliveryPersonID, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) StartBatch(w http.ResponseWriter, r *http.Request) {
+	b, err := h.svc.StartBatch(r.Context(), pathID(r), middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) RegisterBatchTaskResult(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Result string `json:"result"`
+		Note   string `json:"note"`
+	}
+	if !h.parseJSON(w, r, &body) {
+		return
+	}
+	taskID := atoi64(r.PathValue("task_id"))
+	b, err := h.svc.RegisterBatchTaskResult(r.Context(), pathID(r), taskID, body.Result, body.Note, middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
+func (h *Handler) EndBatch(w http.ResponseWriter, r *http.Request) {
+	b, err := h.svc.EndBatch(r.Context(), pathID(r), middleware.Operator(r))
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, b)
+}
+
 // ---------- stats ----------
 
 func (h *Handler) StatsTodayMeals(w http.ResponseWriter, r *http.Request) {
@@ -444,6 +604,16 @@ func (h *Handler) StatsDeliveryCompletion(w http.ResponseWriter, r *http.Request
 func (h *Handler) StatsAreaSummary(w http.ResponseWriter, r *http.Request) {
 	date := r.URL.Query().Get("serve_date")
 	res, err := h.svc.StatsAreaSummary(r.Context(), date)
+	if err != nil {
+		response.Fail(w, err)
+		return
+	}
+	response.OK(w, res)
+}
+
+func (h *Handler) StatsBatchArea(w http.ResponseWriter, r *http.Request) {
+	date := r.URL.Query().Get("serve_date")
+	res, err := h.svc.StatsBatchArea(r.Context(), date)
 	if err != nil {
 		response.Fail(w, err)
 		return

@@ -9,15 +9,23 @@ import (
 )
 
 //go:embed 0001_init.sql
-var schema string
+var schema0001 string
 
-// Run executes the embedded migration SQL against the database. Statements are
-// split on a semicolon followed by a newline so the DSN may use multiStatements
-// or not.
+//go:embed 0002_delivery_batches.sql
+var schema0002 string
+
+// migrations are applied in order. Each file is split into individual
+// statements on a semicolon followed by a newline so the DSN need not use
+// multiStatements.
+var migrations = []string{schema0001, schema0002}
+
+// Run executes every embedded migration SQL file against the database in order.
 func Run(ctx context.Context, db *sql.DB) error {
-	for _, stmt := range splitStatements(schema) {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("migration failed: %w", err)
+	for _, m := range migrations {
+		for _, stmt := range splitStatements(m) {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration failed: %w", err)
+			}
 		}
 	}
 	return nil

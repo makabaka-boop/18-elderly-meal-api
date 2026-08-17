@@ -10,7 +10,38 @@ go run ./cmd/server
 go test ./...
 ```
 
-服务启动时自动执行 `migrations/0001_init.sql`。主要接口包括 `/api/elders`、`/api/tags`、`/api/menus`、`/api/orders`、`/api/delivery-persons`、`/api/tasks`、`/api/sign-offs` 和 `/api/stats/*`，成功响应统一为 `{code,message,data}`。
+服务启动时自动执行 `internal/migrate` 下的增量迁移（`0001_init.sql`、`0002_delivery_batches.sql`）。主要接口包括 `/api/elders`、`/api/tags`、`/api/menus`、`/api/orders`、`/api/delivery-persons`、`/api/tasks`、`/api/batches`、`/api/sign-offs` 和 `/api/stats/*`，成功响应统一为 `{code,message,data}`。
+
+## 迭代二：配送批次
+
+在现有配送任务上新增配送批次（`delivery_batches`）、批次任务明细（`delivery_batch_tasks`）和路线节点（`delivery_route_nodes`），并为配送员增加可维护的单次配送上限（`delivery_persons.max_per_delivery`）。核心规则：
+
+- 创建批次时指定配送日期、餐次、社区片区，餐次必须为 breakfast/lunch/dinner；可选在创建或之后分派启用状态的配送员。
+- 添加/移除/重排任务与设置路线节点仅在批次为 `draft` 时允许；路线节点序号必须从 1 连续且不可重复。
+- 创建或添加任务时只能选择订单已确认且未加入其他有效批次（draft/delivering）的配送任务；批次任务总数不得超过分派配送员的单次配送上限。
+- 开始配送（`draft` → `delivering`）后禁止添加/移除/重排任务，并在事务内将批次内所有任务分派给该配送员。
+- 配送中可登记单个任务签收、拒收或联系不上（拒收与联系不上需填写原因），批次任务明细与配送任务状态在同一事务内同步。
+- 所有任务签收或登记异常后方可结束批次（`delivering` → `finished`）；批次状态变化均在事务内同步任务状态并写操作记录。
+- 新增 `GET /api/v1/stats/batch-area` 按社区片区统计平均配送时长（分钟）与批次完成率。
+
+### 批次接口示例
+
+```bash
+# 创建批次
+curl -X POST http://localhost:8123/api/v1/batches -H 'Content-Type: application/json' -H 'X-Operator: clerk01' -d '{"serve_date":"2026-08-17","meal_type":"lunch","community_area":"东区"}'
+# 查询可加入批次的配送任务
+curl 'http://localhost:8123/api/v1/batches/eligible-tasks?meal_type=lunch&community_area=东区'
+# 添加任务、设置路线节点、分派配送员、开始配送
+curl -X POST http://localhost:8123/api/v1/batches/{id}/tasks -H 'Content-Type: application/json' -H 'X-Operator: clerk01' -d '{"task_id":1}'
+curl -X PUT http://localhost:8123/api/v1/batches/{id}/route-nodes -H 'Content-Type: application/json' -d '{"nodes":[{"seq":1,"name":"东门","address":"幸福路1号","community_area":"东区"}]}'
+curl -X POST http://localhost:8123/api/v1/batches/{id}/assign -H 'Content-Type: application/json' -d '{"delivery_person_id":1}'
+curl -X POST http://localhost:8123/api/v1/batches/{id}/start -H 'X-Operator: rider01'
+# 登记单个任务结果并结束批次
+curl -X POST http://localhost:8123/api/v1/batches/{id}/tasks/{task_id}/result -H 'Content-Type: application/json' -d '{"result":"signed","note":"本人签收"}'
+curl -X POST http://localhost:8123/api/v1/batches/{id}/end -H 'X-Operator: rider01'
+# 片区统计
+curl 'http://localhost:8123/api/v1/stats/batch-area'
+```
 
 ## 示例
 

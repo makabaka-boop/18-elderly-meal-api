@@ -25,6 +25,10 @@ func (s *Service) PingDB(ctx context.Context) error {
 
 func todayStr() string { return time.Now().Format("2006-01-02") }
 
+// defaultMaxPerDelivery is the single-delivery capacity assigned when a
+// delivery person is created without an explicit max_per_delivery.
+const defaultMaxPerDelivery = 10
+
 // ---------- dietary tags ----------
 
 func (s *Service) CreateTag(ctx context.Context, t *model.Tag) error {
@@ -238,6 +242,12 @@ func (s *Service) CreateDeliveryPerson(ctx context.Context, p *model.DeliveryPer
 	if p.Status == 0 {
 		p.Status = model.StatusActive
 	}
+	if p.MaxPerDelivery == 0 {
+		p.MaxPerDelivery = defaultMaxPerDelivery
+	}
+	if p.MaxPerDelivery < 1 {
+		return response.ErrInvalidParam("max_per_delivery must be at least 1")
+	}
 	return store.CreateDeliveryPerson(ctx, s.db, p)
 }
 
@@ -252,6 +262,9 @@ func (s *Service) GetDeliveryPerson(ctx context.Context, id int64) (*model.Deliv
 func (s *Service) UpdateDeliveryPerson(ctx context.Context, p *model.DeliveryPerson) error {
 	if err := validatePerson(p); err != nil {
 		return err
+	}
+	if p.MaxPerDelivery < 1 {
+		return response.ErrInvalidParam("max_per_delivery must be at least 1")
 	}
 	if err := store.UpdateDeliveryPerson(ctx, s.db, p); err != nil {
 		return response.ErrNotFound("delivery person not found")
@@ -536,6 +549,427 @@ func (s *Service) StatsAreaSummary(ctx context.Context, date string) ([]model.Ar
 		return nil, response.NewBizError(response.CodeDBError, err.Error())
 	}
 	return a, nil
+}
+
+// ---------- delivery batches ----------
+
+// CreateBatch creates a draft delivery batch for a serve date, meal type and
+// community area. An optional delivery person may be assigned at creation time.
+func (s *Service) CreateBatch(ctx context.Context, b *model.DeliveryBatch) (*model.DeliveryBatch, error) {
+	if !model.IsValidMealType(b.MealType) {
+		return nil, response.ErrInvalidParam("meal_type must be breakfast, lunch or dinner")
+	}
+	if _, err := time.Parse("2006-01-02", b.ServeDate); err != nil {
+		return nil, response.ErrInvalidParam("serve_date must be YYYY-MM-DD")
+	}
+	if strings.TrimSpace(b.CommunityArea) == "" {
+		return nil, response.ErrInvalidParam("community_area is required")
+	}
+	if b.DeliveryPersonID != 0 {
+		p, err := store.GetDeliveryPerson(ctx, s.db, b.DeliveryPersonID)
+		if err != nil || p.Status != model.StatusActive {
+			return nil, response.NewBizError(response.CodeStateConflict, "delivery person is not enabled")
+		}
+	}
+	b.Status = model.BatchDraft
+	if err := store.CreateBatch(ctx, s.db, b); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, s.db, "batch", b.ID, "create", b.CreatedBy,
+		fmt.Sprintf("%s %s %s", b.ServeDate, b.MealType, b.CommunityArea))
+	return b, nil
+}
+
+func (s *Service) GetBatch(ctx context.Context, id int64) (*model.DeliveryBatch, error) {
+	b, err := store.GetBatch(ctx, s.db, id)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	return b, nil
+}
+
+func (s *Service) ListBatches(ctx context.Context, f store.BatchFilter, page, size int) ([]model.DeliveryBatch, int64, error) {
+	return store.ListBatches(ctx, s.db, f, page, size)
+}
+
+// ListEligibleBatchTasks lists confirmed delivery tasks that are not yet
+// attached to any active batch, optionally filtered by serve date, meal type
+// and area.
+func (s *Service) ListEligibleBatchTasks(ctx context.Context, serveDate, mealType, area string, page, size int) ([]store.EligibleBatchTask, int64, error) {
+	return store.ListEligibleBatchTasks(ctx, s.db, serveDate, mealType, area, page, size)
+}
+
+// AddBatchTask attaches a confirmed, un-batched delivery task to a draft batch.
+// The total number of tasks must not exceed the assigned delivery person's
+// single-delivery capacity.
+func (s *Service) AddBatchTask(ctx context.Context, batchID, taskID int64, operator string) (*model.DeliveryBatch, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+
+	b, err := store.GetBatchForUpdate(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDraft {
+		return nil, response.ErrState("tasks can only be added to a draft batch")
+	}
+
+	// Task must exist and be confirmed (pending dispatch).
+	task, err := store.GetTask(ctx, tx, taskID)
+	if err != nil {
+		return nil, response.ErrNotFound("task not found")
+	}
+	if task.Status != model.TaskPending {
+		return nil, response.NewBizError(response.CodeStateConflict, "task is not a confirmed pending-dispatch task")
+	}
+	// Must not already belong to an active batch.
+	if active, _ := store.TaskActiveBatch(ctx, tx, taskID); active != 0 {
+		return nil, response.NewBizError(response.CodeStateConflict, "task already belongs to an active batch")
+	}
+
+	// Capacity check against the assigned delivery person, if any.
+	if b.DeliveryPersonID != 0 {
+		person, err := store.GetDeliveryPerson(ctx, tx, b.DeliveryPersonID)
+		if err != nil || person.Status != model.StatusActive {
+			return nil, response.NewBizError(response.CodeStateConflict, "delivery person is not enabled")
+		}
+		count, err := store.CountBatchTasks(ctx, tx, batchID)
+		if err != nil {
+			return nil, response.NewBizError(response.CodeDBError, err.Error())
+		}
+		if count+1 > person.MaxPerDelivery {
+			return nil, response.NewBizError(response.CodeStateConflict,
+				fmt.Sprintf("batch task count %d would exceed delivery capacity %d", count+1, person.MaxPerDelivery))
+		}
+	}
+
+	if _, err := store.AddBatchTask(ctx, tx, batchID, taskID, operator); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, tx, "batch", batchID, "add_task", operator, fmt.Sprintf("task:%d", taskID))
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, batchID)
+}
+
+// RemoveBatchTask removes a task from a draft batch and renumbers the rest.
+func (s *Service) RemoveBatchTask(ctx context.Context, batchID, taskID int64, operator string) (*model.DeliveryBatch, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+	b, err := store.GetBatchForUpdate(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDraft {
+		return nil, response.ErrState("tasks can only be removed from a draft batch")
+	}
+	if err := store.RemoveBatchTask(ctx, tx, batchID, taskID); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, tx, "batch", batchID, "remove_task", operator, fmt.Sprintf("task:%d", taskID))
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, batchID)
+}
+
+// ReorderBatchTasks rewrites the delivery order of a draft batch's tasks.
+// orderedTaskIDs must contain exactly the current task ids (no more, no less).
+func (s *Service) ReorderBatchTasks(ctx context.Context, batchID int64, orderedTaskIDs []int64, operator string) (*model.DeliveryBatch, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+	b, err := store.GetBatchForUpdate(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDraft {
+		return nil, response.ErrState("tasks can only be reordered in a draft batch")
+	}
+	// Validate the reordered set matches the current set exactly. GetBatchForUpdate
+	// does not load tasks, so query the task ids directly.
+	currentIDs, err := storeBatchTaskIDs(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	current := map[int64]bool{}
+	for _, tid := range currentIDs {
+		current[tid] = true
+	}
+	if len(orderedTaskIDs) != len(current) {
+		return nil, response.ErrInvalidParam("ordered task list must contain exactly the batch's current tasks")
+	}
+	seen := map[int64]bool{}
+	for _, tid := range orderedTaskIDs {
+		if !current[tid] {
+			return nil, response.ErrInvalidParam(fmt.Sprintf("task %d is not part of this batch", tid))
+		}
+		if seen[tid] {
+			return nil, response.ErrInvalidParam("ordered task list contains duplicates")
+		}
+		seen[tid] = true
+	}
+	if err := store.ReorderBatchTasks(ctx, tx, batchID, orderedTaskIDs); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, tx, "batch", batchID, "reorder", operator, "")
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, batchID)
+}
+
+// storeBatchTaskIDs returns the ordered task ids of a batch.
+func storeBatchTaskIDs(ctx context.Context, q store.DBTX, batchID int64) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT task_id FROM delivery_batch_tasks WHERE batch_id=? ORDER BY seq ASC`, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// SetBatchRouteNodes replaces the route nodes of a draft batch. Sequence
+// numbers must be contiguous starting at 1 and unique.
+func (s *Service) SetBatchRouteNodes(ctx context.Context, batchID int64, nodes []model.RouteNode, operator string) (*model.DeliveryBatch, error) {
+	if err := validateRouteNodes(nodes); err != nil {
+		return nil, err
+	}
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+	b, err := store.GetBatchForUpdate(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDraft {
+		return nil, response.ErrState("route nodes can only be set on a draft batch")
+	}
+	if err := store.SetRouteNodes(ctx, tx, batchID, nodes); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	store.LogOp(ctx, tx, "batch", batchID, "set_route", operator, fmt.Sprintf("%d nodes", len(nodes)))
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, batchID)
+}
+
+// validateRouteNodes ensures seq is contiguous from 1, unique, and each node
+// has a name.
+func validateRouteNodes(nodes []model.RouteNode) error {
+	if len(nodes) == 0 {
+		return response.ErrInvalidParam("at least one route node is required")
+	}
+	seen := map[int]bool{}
+	for i, n := range nodes {
+		if n.Seq != i+1 {
+			return response.ErrInvalidParam("route node seq must be contiguous starting at 1")
+		}
+		if seen[n.Seq] {
+			return response.ErrInvalidParam("route node seq must be unique")
+		}
+		seen[n.Seq] = true
+		if strings.TrimSpace(n.Name) == "" {
+			return response.ErrInvalidParam("route node name is required")
+		}
+	}
+	return nil
+}
+
+// AssignBatchPerson assigns an enabled delivery person to a draft batch. The
+// current task count must not exceed the person's single-delivery capacity.
+func (s *Service) AssignBatchPerson(ctx context.Context, batchID, personID int64, operator string) (*model.DeliveryBatch, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+	b, err := store.GetBatchForUpdate(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDraft {
+		return nil, response.ErrState("delivery person can only be assigned to a draft batch")
+	}
+	person, err := store.GetDeliveryPerson(ctx, tx, personID)
+	if err != nil || person.Status != model.StatusActive {
+		return nil, response.NewBizError(response.CodeStateConflict, "delivery person is not enabled")
+	}
+	count, err := store.CountBatchTasks(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if count > person.MaxPerDelivery {
+		return nil, response.NewBizError(response.CodeStateConflict,
+			fmt.Sprintf("batch task count %d exceeds delivery capacity %d", count, person.MaxPerDelivery))
+	}
+	if err := store.AssignBatchPerson(ctx, tx, batchID, personID, operator); err != nil {
+		return nil, response.ErrState("batch is not in draft state")
+	}
+	store.LogOp(ctx, tx, "batch", batchID, "assign_person", operator, fmt.Sprintf("person:%d", personID))
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, batchID)
+}
+
+// StartBatch transitions a batch from draft to delivering. Within the same
+// transaction every pending batch task's underlying delivery task is dispatched
+// to the batch's delivery person. Requires an assigned, enabled person and at
+// least one task.
+func (s *Service) StartBatch(ctx context.Context, id int64, operator string) (*model.DeliveryBatch, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+
+	b, err := store.GetBatchForUpdate(ctx, tx, id)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDraft {
+		return nil, response.ErrState("only a draft batch can be started")
+	}
+	if b.DeliveryPersonID == 0 {
+		return nil, response.ErrState("batch has no assigned delivery person")
+	}
+	person, err := store.GetDeliveryPerson(ctx, tx, b.DeliveryPersonID)
+	if err != nil || person.Status != model.StatusActive {
+		return nil, response.NewBizError(response.CodeStateConflict, "delivery person is not enabled")
+	}
+	tasks, _ := storeBatchTaskIDs(ctx, tx, id)
+	if len(tasks) == 0 {
+		return nil, response.ErrState("batch has no tasks")
+	}
+	// Dispatch every underlying task to the batch person within the tx.
+	for _, tid := range tasks {
+		if err := store.DispatchTask(ctx, tx, tid, b.DeliveryPersonID, operator); err != nil {
+			return nil, response.ErrState("one or more tasks are not in a dispatchable state")
+		}
+	}
+	if err := store.SetBatchStatus(ctx, tx, id, model.BatchDraft, model.BatchDelivering, operator); err != nil {
+		return nil, response.ErrState("batch is not in draft state")
+	}
+	store.LogOp(ctx, tx, "batch", id, "start", operator, "")
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, id)
+}
+
+// RegisterBatchTaskResult records a sign-off or exception (rejected /
+// unreachable) for a single batch task while delivering. The batch task detail
+// and the underlying delivery task are updated in the same transaction.
+func (s *Service) RegisterBatchTaskResult(ctx context.Context, batchID, taskID int64, result, note string, operator string) (*model.DeliveryBatch, error) {
+	if result != model.BatchTaskSigned && result != model.BatchTaskRejected && result != model.BatchTaskUnreachable {
+		return nil, response.ErrInvalidParam("result must be signed, rejected or unreachable")
+	}
+	if (result == model.BatchTaskRejected || result == model.BatchTaskUnreachable) && strings.TrimSpace(note) == "" {
+		return nil, response.ErrInvalidParam("note is required for rejection or unreachable result")
+	}
+
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+
+	b, err := store.GetBatchForUpdate(ctx, tx, batchID)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDelivering {
+		return nil, response.ErrState("results can only be registered for a delivering batch")
+	}
+
+	// Map the batch task result onto the underlying delivery task status and
+	// synchronise both within the transaction.
+	var taskTo string
+	switch result {
+	case model.BatchTaskSigned:
+		taskTo = model.TaskSigned
+	case model.BatchTaskRejected:
+		taskTo = model.TaskRejected
+	case model.BatchTaskUnreachable:
+		// Unreachable is an exception: keep the underlying task as rejected so
+		// it is terminal and counted, but the batch task keeps its own status.
+		taskTo = model.TaskRejected
+	}
+	if err := store.SetBatchTaskStatus(ctx, tx, batchID, taskID, model.BatchTaskPending, result, note, operator); err != nil {
+		return nil, response.ErrState("batch task is not pending or does not belong to this batch")
+	}
+	if err := store.SetTaskStatus(ctx, tx, taskID, model.TaskDispatched, taskTo, operator); err != nil {
+		return nil, response.ErrState("delivery task is not in dispatched state or has already been processed")
+	}
+	store.LogOp(ctx, tx, "batch", batchID, "task_result", operator, fmt.Sprintf("task:%d %s", taskID, result))
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, batchID)
+}
+
+// EndBatch finishes a delivering batch. Every batch task must be terminal
+// (signed, rejected or unreachable); otherwise the batch cannot be ended.
+func (s *Service) EndBatch(ctx context.Context, id int64, operator string) (*model.DeliveryBatch, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	defer tx.Rollback()
+
+	b, err := store.GetBatchForUpdate(ctx, tx, id)
+	if err != nil {
+		return nil, response.ErrNotFound("batch not found")
+	}
+	if b.Status != model.BatchDelivering {
+		return nil, response.ErrState("only a delivering batch can be ended")
+	}
+	counts, err := store.CountBatchTasksByStatus(ctx, tx, id)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	if counts[model.BatchTaskPending] > 0 {
+		return nil, response.ErrState("batch still has pending tasks; complete or register an exception for each first")
+	}
+	if err := store.SetBatchStatus(ctx, tx, id, model.BatchDelivering, model.BatchFinished, operator); err != nil {
+		return nil, response.ErrState("batch is not in delivering state")
+	}
+	store.LogOp(ctx, tx, "batch", id, "end", operator, "")
+	if err := tx.Commit(); err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return store.GetBatch(ctx, s.db, id)
+}
+
+// StatsBatchArea returns per-community-area average delivery duration and batch
+// completion rate.
+func (s *Service) StatsBatchArea(ctx context.Context, serveDate string) ([]model.BatchAreaStat, error) {
+	out, err := store.StatsBatchArea(ctx, s.db, serveDate)
+	if err != nil {
+		return nil, response.NewBizError(response.CodeDBError, err.Error())
+	}
+	return out, nil
 }
 
 // ConflictNames returns human-readable descriptions of elder restriction tags

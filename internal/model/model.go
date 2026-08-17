@@ -24,6 +24,21 @@ const (
 	TaskCancelled  = "cancelled"
 )
 
+// Delivery batch statuses.
+const (
+	BatchDraft      = "draft"
+	BatchDelivering = "delivering"
+	BatchFinished   = "finished"
+)
+
+// Batch task detail statuses (per-task outcome within a batch).
+const (
+	BatchTaskPending     = "pending"
+	BatchTaskSigned      = "signed"
+	BatchTaskRejected    = "rejected"
+	BatchTaskUnreachable = "unreachable"
+)
+
 // Sign-off results.
 const (
 	SignSigned   = "signed"
@@ -124,16 +139,17 @@ type OrderDetail struct {
 }
 
 type DeliveryPerson struct {
-	ID            int64      `json:"id"`
-	Name          string     `json:"name"`
-	Phone         string     `json:"phone"`
-	CommunityArea string     `json:"community_area"`
-	Status        int        `json:"status"`
-	CreatedBy     string     `json:"created_by"`
-	UpdatedBy     string     `json:"updated_by"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	ArchivedAt    *time.Time `json:"archived_at,omitempty"`
+	ID             int64      `json:"id"`
+	Name           string     `json:"name"`
+	Phone          string     `json:"phone"`
+	CommunityArea  string     `json:"community_area"`
+	Status         int        `json:"status"`
+	MaxPerDelivery int        `json:"max_per_delivery"`
+	CreatedBy      string     `json:"created_by"`
+	UpdatedBy      string     `json:"updated_by"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	ArchivedAt     *time.Time `json:"archived_at,omitempty"`
 }
 
 type DeliveryTask struct {
@@ -145,6 +161,50 @@ type DeliveryTask struct {
 	UpdatedBy        string    `json:"updated_by"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// DeliveryBatch groups confirmed delivery tasks for a serve date, meal type
+// and community area so they can be dispatched and completed together.
+type DeliveryBatch struct {
+	ID               int64       `json:"id"`
+	ServeDate        string      `json:"serve_date"`
+	MealType         string      `json:"meal_type"`
+	CommunityArea    string      `json:"community_area"`
+	DeliveryPersonID int64       `json:"delivery_person_id,omitempty"`
+	Status           string      `json:"status"`
+	Tasks            []BatchTask `json:"tasks,omitempty"`
+	Nodes            []RouteNode `json:"nodes,omitempty"`
+	StartedAt        *time.Time  `json:"started_at,omitempty"`
+	FinishedAt       *time.Time  `json:"finished_at,omitempty"`
+	CreatedBy        string      `json:"created_by"`
+	UpdatedBy        string      `json:"updated_by"`
+	CreatedAt        time.Time   `json:"created_at"`
+	UpdatedAt        time.Time   `json:"updated_at"`
+}
+
+// BatchTask is a delivery task attached to a batch with its delivery order and
+// per-task outcome. Task embeds the underlying delivery task for convenience.
+type BatchTask struct {
+	ID        int64         `json:"id"`
+	BatchID   int64         `json:"batch_id"`
+	TaskID    int64         `json:"task_id"`
+	Seq       int           `json:"seq"`
+	Status    string        `json:"status"`
+	Note      string        `json:"note"`
+	CreatedAt time.Time     `json:"created_at"`
+	UpdatedAt time.Time     `json:"updated_at"`
+	Task      *DeliveryTask `json:"task,omitempty"`
+}
+
+// RouteNode is an ordered stop a delivery person follows within a batch.
+type RouteNode struct {
+	ID            int64     `json:"id"`
+	BatchID       int64     `json:"batch_id"`
+	Seq           int       `json:"seq"`
+	Name          string    `json:"name"`
+	Address       string    `json:"address"`
+	CommunityArea string    `json:"community_area"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type SignOff struct {
@@ -191,4 +251,14 @@ type AreaSummary struct {
 	CommunityArea string `json:"community_area"`
 	Orders        int    `json:"orders"`
 	Portions      int    `json:"portions"`
+}
+
+// BatchAreaStat is the per-community-area delivery performance summary:
+// average delivery duration (minutes) and batch completion rate.
+type BatchAreaStat struct {
+	CommunityArea   string  `json:"community_area"`
+	Batches         int     `json:"batches"`
+	AvgDurationMin  float64 `json:"avg_duration_min"`
+	FinishedBatches int     `json:"finished_batches"`
+	CompletionRate  float64 `json:"completion_rate"`
 }
